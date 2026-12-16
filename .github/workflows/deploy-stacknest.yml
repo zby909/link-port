@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  packages: write
 
 concurrency:
   group: stacknest-linkport-deploy
@@ -21,21 +22,29 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build linux/amd64 Docker image and export archive
-        run: |
-          set -euo pipefail
-          IMAGE_TAG="linkport:sha-${GITHUB_SHA::12}"
-          docker build --platform linux/amd64 -t "$IMAGE_TAG" .
-          docker save -o "$RUNNER_TEMP/linkport-linux-amd64.tar" "$IMAGE_TAG"
-          ls -lh "$RUNNER_TEMP/linkport-linux-amd64.tar"
+      - name: Select the image repository
+        run: printf 'IMAGE_NAME=ghcr.io/%s\n' "${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
 
-      - name: Upload Docker image archive artifact
-        uses: actions/upload-artifact@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d15691dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
-          name: linkport-linux-amd64-tar
-          path: ${{ runner.temp }}/linkport-linux-amd64.tar
-          retention-days: 7
-          if-no-files-found: error
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push linux/amd64 image to GHCR
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:latest
+            ${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
       - name: Check if STACKNEST_DEPLOY_TOKEN is configured
         id: deploy_gate
@@ -44,7 +53,7 @@ jobs:
         run: |
           echo "enabled=$HAS_TOKEN" >> "$GITHUB_OUTPUT"
           if [[ "$HAS_TOKEN" != "true" ]]; then
-            echo "STACKNEST_DEPLOY_TOKEN is not set; skipping automatic StackNest deploy. Download artifact linkport-linux-amd64-tar to deploy locally."
+            echo "STACKNEST_DEPLOY_TOKEN is not set; image pushed to GHCR only."
           fi
 
       - name: Install pinned stacknest-deploy CLI
@@ -63,35 +72,36 @@ jobs:
           tar -xzf "$asset"
           ./stacknest-deploy version
 
-      - name: Upload image archive to StackNest and wait for readiness
+      - name: Deploy exact GHCR digest via gh-proxy.com to StackNest
         if: steps.deploy_gate.outputs.enabled == 'true'
         env:
           STACKNEST_URL: ${{ vars.STACKNEST_URL || 'https://stack-nest.zby909.top' }}
           STACKNEST_DEPLOY_TOKEN: ${{ secrets.STACKNEST_DEPLOY_TOKEN }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE_PREFIX: ${{ vars.STACKNEST_IMAGE_PREFIX || 'gh-proxy.com/docker/' }}
         run: |
           set -euo pipefail
-          CLI="$RUNNER_TEMP/stacknest-cli/stacknest-deploy"
-          STATUS_JSON="$("$CLI" app status --url "$STACKNEST_URL")"
-          GEN="$(printf '%s' "$STATUS_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["generation"])')"
-          CAN_UPLOAD="$(printf '%s' "$STATUS_JSON" | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("canUploadImage", False)).lower())')"
-          if [[ "$CAN_UPLOAD" != "true" ]]; then
-            echo "Target StackNest token does not allow image archive upload (canUploadImage=$CAN_UPLOAD)" >&2
-            exit 1
-          fi
-          "$CLI" app deploy \
+          "$RUNNER_TEMP/stacknest-cli/stacknest-deploy" app deploy \
             --url "$STACKNEST_URL" \
-            --file "$RUNNER_TEMP/linkport-linux-amd64.tar" \
-            --expected-generation "$GEN" \
+            --image "${IMAGE_PREFIX}${IMAGE_NAME}@${IMAGE_DIGEST}" \
             --timeout 75m \
             | tee "$RUNNER_TEMP/stacknest-deployment.json"
 
-      - name: Record deployment receipt
+      - name: Record image and deployment summary
         if: always()
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE_PREFIX: ${{ vars.STACKNEST_IMAGE_PREFIX || 'gh-proxy.com/docker/' }}
         run: |
+          {
+            echo "### LinkPort GHCR Image"
+            echo ""
+            echo "- Latest (via proxy): \`${IMAGE_PREFIX}${IMAGE_NAME}:latest\`"
+            echo "- Immutable digest (via proxy): \`${IMAGE_PREFIX}${IMAGE_NAME}@${IMAGE_DIGEST}\`"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
           if [[ -s "$RUNNER_TEMP/stacknest-deployment.json" ]]; then
             printf '### StackNest deployment\n\n```json\n' >> "$GITHUB_STEP_SUMMARY"
             cat "$RUNNER_TEMP/stacknest-deployment.json" >> "$GITHUB_STEP_SUMMARY"
             printf '\n```\n' >> "$GITHUB_STEP_SUMMARY"
-          else
-            printf '### LinkPort Docker archive built\n\nDownload artifact `linkport-linux-amd64-tar` and deploy with `stacknest-deploy app deploy --file linkport-linux-amd64.tar`.\n' >> "$GITHUB_STEP_SUMMARY"
           fi
