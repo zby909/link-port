@@ -29,7 +29,26 @@ jobs:
           docker save -o "$RUNNER_TEMP/linkport-linux-amd64.tar" "$IMAGE_TAG"
           ls -lh "$RUNNER_TEMP/linkport-linux-amd64.tar"
 
+      - name: Upload Docker image archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linkport-linux-amd64-tar
+          path: ${{ runner.temp }}/linkport-linux-amd64.tar
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Check if STACKNEST_DEPLOY_TOKEN is configured
+        id: deploy_gate
+        env:
+          HAS_TOKEN: ${{ secrets.STACKNEST_DEPLOY_TOKEN != '' }}
+        run: |
+          echo "enabled=$HAS_TOKEN" >> "$GITHUB_OUTPUT"
+          if [[ "$HAS_TOKEN" != "true" ]]; then
+            echo "STACKNEST_DEPLOY_TOKEN is not set; skipping automatic StackNest deploy. Download artifact linkport-linux-amd64-tar to deploy locally."
+          fi
+
       - name: Install pinned stacknest-deploy CLI
+        if: steps.deploy_gate.outputs.enabled == 'true'
         env:
           CLI_VERSION: ${{ vars.STACKNEST_CLI_VERSION || 'v1.5.3' }}
           GH_TOKEN: ${{ github.token }}
@@ -45,6 +64,7 @@ jobs:
           ./stacknest-deploy version
 
       - name: Upload image archive to StackNest and wait for readiness
+        if: steps.deploy_gate.outputs.enabled == 'true'
         env:
           STACKNEST_URL: ${{ vars.STACKNEST_URL || 'https://stack-nest.zby909.top' }}
           STACKNEST_DEPLOY_TOKEN: ${{ secrets.STACKNEST_DEPLOY_TOKEN }}
@@ -72,4 +92,6 @@ jobs:
             printf '### StackNest deployment\n\n```json\n' >> "$GITHUB_STEP_SUMMARY"
             cat "$RUNNER_TEMP/stacknest-deployment.json" >> "$GITHUB_STEP_SUMMARY"
             printf '\n```\n' >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf '### LinkPort Docker archive built\n\nDownload artifact `linkport-linux-amd64-tar` and deploy with `stacknest-deploy app deploy --file linkport-linux-amd64.tar`.\n' >> "$GITHUB_STEP_SUMMARY"
           fi
