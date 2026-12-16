@@ -1,0 +1,15 @@
+/data/
+*.exe
+*.tar
+*.zip
+*.key
+*.lpb
+*token*.txt
+部署token.txt
+ADMIN_KEY*
+invite*.txt
+.env*
+portal
+desk
+!/cmd/portal/
+!/cmd/desk/

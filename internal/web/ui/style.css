@@ -1,0 +1,541 @@
+:root {
+  font:
+    15px/1.6 "Noto Sans CJK SC",
+    "PingFang SC",
+    "Microsoft YaHei",
+    sans-serif;
+  --paper: #f7f8f3;
+  --ink: #172e27;
+  --pine: #104e42;
+  --line: #d8ded6;
+  --quiet: #52665f;
+  --accent: #c8fa8b;
+  background: var(--paper);
+  color: var(--ink);
+}
+* {
+  box-sizing: border-box;
+}
+[hidden] {
+  display: none !important;
+}
+body {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  min-height: 100svh;
+}
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+button,
+a {
+  touch-action: manipulation;
+}
+button {
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  min-height: 40px;
+  border-radius: 8px;
+  padding: 8px 16px;
+  font-weight: 600;
+}
+button:hover {
+  background: #e6ede6;
+}
+button:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+button:focus-visible,
+a:focus-visible {
+  outline: 3px solid #157666;
+  outline-offset: 2px;
+}
+header {
+  border-bottom: 1px solid var(--line);
+}
+nav,
+footer,
+main {
+  width: min(1150px, 92vw);
+  margin: auto;
+}
+nav,
+.title,
+footer,
+.eyebrow,
+.brand,
+.row,
+.row-head,
+.actions,
+.tabs {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.row-head {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+nav {
+  min-height: 76px;
+}
+.brand {
+  font:
+    700 27px/1.2 "Trebuchet MS",
+    sans-serif;
+  letter-spacing: -1.2px;
+}
+.brand svg {
+  width: 38px;
+}
+.mode {
+  font-size: 13px;
+  color: var(--quiet);
+  border-left: 1px solid var(--line);
+  padding-left: 14px;
+}
+.grow {
+  flex: 1;
+}
+main {
+  padding: 40px 0;
+}
+#welcome {
+  display: grid;
+  grid-template-columns: 1.08fr 1fr;
+  border: 1px solid var(--line);
+  background: white;
+  border-radius: 20px;
+  overflow: hidden;
+  box-shadow: 0 22px 50px #143c2a09;
+}
+.intro,
+.formbox {
+  padding: clamp(28px, 4.6vw, 60px);
+}
+.intro {
+  color: white;
+  background: #164e43;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+.intro small {
+  color: var(--accent);
+}
+small,
+code {
+  font:
+    13px/1.65 "Cascadia Code",
+    Consolas,
+    monospace;
+  letter-spacing: 0.06em;
+}
+.intro h1 {
+  font:
+    600 clamp(38px, 4.4vw, 62px)/1.28 "Noto Serif CJK SC",
+    "Songti SC",
+    serif;
+  letter-spacing: -0.035em;
+  margin: 24px 0;
+}
+.route {
+  width: 100%;
+}
+.intro p {
+  color: #d4e5dc;
+  margin: 18px 0 0;
+  max-width: 28em;
+}
+.formbox {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+.banner {
+  background: #eaf5ee;
+  border: 1px solid #bcdbc8;
+  color: #104e42;
+  padding: 12px 14px;
+  border-radius: 10px;
+  font-size: 14px;
+  margin-bottom: 18px;
+}
+.tabs {
+  gap: 24px;
+  border-bottom: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+.tab {
+  border-radius: 0;
+  padding: 12px 1px;
+  border-bottom: 3px solid transparent;
+  color: var(--quiet);
+}
+.tab.on {
+  border-color: var(--pine);
+  color: var(--pine);
+}
+.tab:hover {
+  background: none;
+  color: #10776b;
+}
+.formbox .tab {
+  font-size: 19px;
+}
+label {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+  margin-top: 18px;
+}
+label.check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 500;
+  cursor: pointer;
+}
+label.check input[type="checkbox"] {
+  display: inline-block;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--pine);
+}
+input,
+select {
+  display: block;
+  font-size: 15px;
+  font-weight: 400;
+  margin-top: 6px;
+  width: 100%;
+  height: 46px;
+  padding: 0 14px;
+  background: #fbfcfa;
+  outline: none;
+  border: 1px solid #cbd5cb;
+  border-radius: 8px;
+}
+input:focus,
+select:focus {
+  border-color: var(--pine);
+  box-shadow: 0 0 0 3px #206d451a;
+}
+.preview-box {
+  margin-top: 14px;
+  padding: 12px 14px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font:
+    13px/1.6 "Cascadia Code",
+    Consolas,
+    monospace;
+  color: var(--pine);
+  overflow-wrap: anywhere;
+}
+.fill {
+  width: 100%;
+  margin-top: 24px;
+  height: 48px;
+}
+.primary {
+  background: var(--pine);
+  color: white;
+}
+.primary:hover {
+  background: #076755;
+}
+.minor {
+  border: 1px solid var(--line);
+  background: white;
+}
+.danger {
+  color: #a53424;
+}
+.danger:hover {
+  background: #fcf1ed;
+}
+.note,
+footer,
+#who {
+  font-size: 13px;
+  color: var(--quiet);
+}
+.note {
+  margin: 12px 0 0;
+}
+footer,
+.title,
+.eyebrow {
+  justify-content: space-between;
+}
+footer {
+  padding: 20px 0;
+  border-top: 1px solid var(--line);
+  margin: 0 auto;
+}
+#downloads {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-top: 28px;
+  padding: 20px 0;
+  border-top: 1px solid var(--line);
+}
+#downloads .note {
+  margin-top: 4px;
+}
+#downloads a,
+.btn-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 6px 12px;
+  font-size: 14px;
+  background: #e6eee6;
+  border-radius: 8px;
+  text-decoration: none;
+}
+#downloads a:hover,
+.btn-link:hover {
+  background: var(--accent);
+}
+#panel {
+  min-height: 65vh;
+}
+.eyebrow {
+  color: var(--quiet);
+}
+#live {
+  color: var(--pine);
+  font-size: 13px;
+}
+#live:before {
+  content: "●";
+  color: #369966;
+  margin-right: 6px;
+}
+#title {
+  font-size: clamp(28px, 3vw, 40px);
+  letter-spacing: -0.03em;
+  margin: 10px 0 0;
+}
+#summary {
+  margin: 6px 0 22px;
+  color: var(--quiet);
+}
+#list {
+  margin: 20px 0 18px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: white;
+  overflow: hidden;
+}
+.row {
+  padding: 18px 24px;
+  justify-content: space-between;
+}
+.row.mono {
+  font:
+    13px/1.6 "Cascadia Code",
+    Consolas,
+    monospace;
+}
+.row + .row {
+  border-top: 1px solid var(--line);
+}
+.row strong {
+  font-size: 17px;
+}
+.row .note {
+  margin-top: 4px;
+}
+.row > div:first-child,
+#who {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+a {
+  color: var(--pine);
+  text-underline-offset: 3px;
+  font-weight: 600;
+}
+.actions {
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.actions button {
+  font-size: 14px;
+  padding: 6px 12px;
+  min-height: 36px;
+}
+.empty {
+  padding: 52px 22px;
+  text-align: center;
+  color: var(--quiet);
+}
+.tag {
+  font-size: 12px;
+  font-weight: 600;
+  background: #e8f6ec;
+  color: #195640;
+  border-radius: 5px;
+  display: inline-block;
+  padding: 2px 8px;
+}
+.tag.idle {
+  background: #f1f2ef;
+  color: var(--quiet);
+}
+.tag.warn {
+  background: #fdf0ec;
+  color: #a53424;
+}
+.tag.proto-web {
+  background: #e5f0ff;
+  color: #1d4e89;
+}
+.tag.proto-tcp {
+  background: #f3eafc;
+  color: #5b2c86;
+}
+.tag.mapped {
+  background: #d8f8b5;
+  color: #173d2b;
+}
+dialog {
+  width: min(490px, 92vw);
+  border: 0;
+  border-radius: 15px;
+  padding: 28px;
+  color: var(--ink);
+}
+dialog::backdrop {
+  background: #122a23a1;
+}
+dialog h2 {
+  font:
+    600 22px/1.3 "Noto Serif CJK SC",
+    serif;
+  margin: 0;
+}
+code {
+  letter-spacing: 0;
+  display: block;
+  overflow-wrap: anywhere;
+  padding: 16px;
+  background: var(--paper);
+  border-radius: 6px;
+}
+#toast {
+  position: fixed;
+  z-index: 2;
+  bottom: 35px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: #172e27;
+  color: white;
+  padding: 12px 20px;
+  border-radius: 9px;
+  width: max-content;
+  max-width: 90vw;
+}
+dialog #toast {
+  position: static;
+  transform: none;
+  margin-top: 16px;
+  width: 100%;
+}
+.entryLink {
+  display: block;
+  margin-top: 6px;
+  font:
+    13px/1.7 "Cascadia Code",
+    Consolas,
+    monospace;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 800px) {
+  #welcome {
+    grid-template-columns: 1fr;
+  }
+  .intro {
+    padding: 25px 28px;
+  }
+  .intro h1 {
+    margin: 12px 0;
+    font-size: 30px;
+  }
+  .intro h1 br,
+  .route,
+  .mode {
+    display: none;
+  }
+  .intro p {
+    margin: 0;
+    font-size: 14px;
+  }
+  .formbox {
+    padding: 18px 26px 28px;
+  }
+  .row {
+    align-items: start;
+    flex-direction: column;
+    padding: 16px;
+  }
+  .actions {
+    gap: 4px;
+  }
+  main {
+    padding: 24px 0;
+  }
+  .brand {
+    font-size: 21px;
+    gap: 5px;
+  }
+  .brand svg {
+    width: 29px;
+  }
+  nav {
+    flex-wrap: wrap;
+    min-height: 64px;
+    padding: 8px 0;
+    gap: 7px;
+  }
+  nav button {
+    font-size: 12px;
+    padding: 5px 9px;
+  }
+  #who {
+    display: none;
+  }
+  #add {
+    font-size: 14px;
+    padding: 6px 10px;
+  }
+  .tabs {
+    gap: 14px;
+  }
+  .tab {
+    font-size: 14px;
+  }
+  .title {
+    flex-wrap: wrap;
+  }
+  footer,
+  .note {
+    font-size: 12px;
+  }
+}

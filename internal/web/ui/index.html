@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>LinkPort 3.0 · 私有 FRP 隧道网关</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <nav>
+        <strong class="brand"
+          ><svg viewBox="0 0 40 40" aria-hidden="true">
+            <rect width="40" height="40" rx="10" fill="#144f43" />
+            <path
+              d="M10 10v20h12M18 22V10h7a6 6 0 0 1 0 12h-7Z"
+              fill="none"
+              stroke="#d2ff8c"
+              stroke-width="3.2"
+            /></svg
+          >LinkPort</strong
+        ><span class="mode">管理控制台</span><span class="grow"></span
+        ><span id="who"></span
+        ><button class="minor" id="logout" hidden>退出登录</button
+        ><button class="minor" id="exit" hidden>关闭程序</button>
+      </nav>
+    </header>
+    <main>
+      <section id="welcome" hidden>
+        <article class="intro">
+          <small>LINKPORT 3.0 &nbsp; / &nbsp; PRIVATE FRP GATEWAY</small>
+          <h1>随处访问<br />本机服务。</h1>
+          <svg
+            class="route"
+            viewBox="0 0 490 156"
+            role="img"
+            aria-label="桌面端通过 WSS 加密隧道连接网关，自动分配独立 HTTPS 域名或安全 TCP 映射"
+          >
+            <defs>
+              <pattern
+                id="dots"
+                width="14"
+                height="14"
+                patternUnits="userSpaceOnUse"
+              >
+                <circle cx="3" cy="3" r="1" fill="#497568" />
+              </pattern>
+            </defs>
+            <rect width="490" height="156" fill="url(#dots)" />
+            <path
+              d="M35 114h110q19 0 31-14l51-52q11-12 28-12h182"
+              fill="none"
+              stroke="#ccfd8a"
+              stroke-width="3"
+            />
+            <path
+              d="M35 36h63q14 0 28 14l51 50q12 14 32 14h228"
+              fill="none"
+              stroke="#b6d7c2"
+              stroke-width="1.5"
+              stroke-dasharray="4 7"
+            />
+            <g stroke="#ccfd8a" fill="#164e43" stroke-width="3">
+              <circle cx="35" cy="114" r="9" />
+              <circle cx="202" cy="74" r="7" />
+              <circle cx="437" cy="36" r="9" />
+            </g>
+            <g fill="#d7e3da" font-family="monospace" font-size="12">
+              <text x="51" y="135">127.0.0.1</text>
+              <text x="278" y="22">FRP · WSS · HTTPS</text>
+            </g>
+          </svg>
+          <p>
+            基于 FRP 加密隧道：Web 应用自动分配带用户名的独立 HTTPS 域名（完整支持全栈 API、WebSocket、SSE），纯 TCP（SSH / 数据库 / RDP）通过桌面端安全接入。所有访问强制统一账号登录。
+          </p>
+        </article>
+        <div class="formbox">
+          <div id="ssoBanner" class="banner" hidden></div>
+          <div class="tabs">
+            <button class="tab on" id="signin">登录</button
+            ><button class="tab" id="signup">接受邀请</button>
+          </div>
+          <form id="auth">
+            <label
+              >账号<input
+                required
+                id="username"
+                name="name"
+                autocomplete="username"
+                placeholder="登录邮箱或 admin"
+                maxlength="150"
+            /></label>
+            <label id="codelabel" hidden
+              >一次性邀请码<input
+                name="code"
+                id="code"
+                autocomplete="off"
+                placeholder="由管理员提供"
+            /></label>
+            <label
+              ><span id="passlabel">密码</span
+              ><input
+                name="password"
+                id="password"
+                type="password"
+                autocomplete="current-password"
+                minlength="12"
+                maxlength="256"
+                placeholder="至少 12 位"
+                required
+            /></label>
+            <button class="primary fill" id="authenticate">进入控制台 ↗</button>
+          </form>
+          <p class="note" id="loginhelp">
+            首次使用请向管理员索取邀请。管理员请使用 admin 和专用登录密钥。
+          </p>
+        </div>
+      </section>
+
+      <section id="panel" hidden>
+        <div class="eyebrow">
+          <small id="kicker">WORKSPACE</small><span id="live">在线</span>
+        </div>
+        <div class="title">
+          <h1 id="title">我的服务</h1>
+          <button id="add" class="primary">＋ 添加服务</button>
+        </div>
+        <p id="summary"></p>
+        <div id="tabs" class="tabs" hidden></div>
+        <div id="list"></div>
+        <p class="note" id="advice"></p>
+        <aside id="downloads" hidden>
+          <div>
+            <strong>下载桌面客户端（内嵌 FRP 客户端，单文件即用）</strong>
+            <div class="note">
+              在提供服务的公司电脑运行以发布 Web / TCP 隧道；在外网电脑运行可接入远程 TCP（SSH / 数据库 / RDP）。访问 Web 独立域名只需浏览器。
+            </div>
+          </div>
+          <div class="actions">
+            <a download href="/downloads/LinkPort-windows-amd64.zip"
+              >Windows x64 ↓</a
+            ><a download href="/downloads/LinkPort-linux-amd64.zip"
+              >Linux x64 ↓</a
+            >
+          </div>
+        </aside>
+      </section>
+
+      <dialog id="dialog">
+        <div class="title">
+          <h2 id="caption"></h2>
+          <button class="minor" id="close" aria-label="关闭">×</button>
+        </div>
+
+        <form id="invite" hidden>
+          <label
+            >成员邮箱<input
+              type="email"
+              name="name"
+              required
+              placeholder="baoyi@company.com" /></label
+          ><label
+            >短用户名（用于独立域名防撞名，可留空自动生成）<input
+              name="handle"
+              id="inviteHandle"
+              pattern="[a-z][a-z0-9]{1,15}"
+              maxlength="16"
+              placeholder="例如 baoyi（小写字母和数字）"
+          /></label>
+          <label class="check"
+            ><input type="checkbox" id="inviteAllPorts" name="allowAllPorts" />
+            允许发布本机任意端口（仅限 127.0.0.1）</label
+          >
+          <label id="invitePortsWrap"
+            >允许的本机端口<input
+              name="ports"
+              id="invitePorts"
+              required
+              placeholder="例如 4318, 3000, 22, 3306"
+          /></label>
+          <p class="note">
+            仅允许转发提供服务电脑自身的 127.0.0.1 回环端口，最多 32 个，用逗号分隔。
+          </p>
+          <button class="primary fill">生成一次性邀请</button>
+        </form>
+
+        <div id="issued" hidden>
+          <p>邀请仅显示一次，24 小时内有效。请通过私密渠道发给受邀人。</p>
+          <p class="note" id="issuedMeta"></p>
+          <code id="issuedCode"></code
+          ><button class="primary fill" id="copyinvite">复制邀请码</button>
+        </div>
+
+        <form id="service" hidden>
+          <label
+            >自定义服务名称<input
+              name="alias"
+              id="svcAlias"
+              placeholder="例如 codeup、vite、ssh"
+              minlength="2"
+              maxlength="24"
+              required
+          /></label>
+          <label
+            >服务类型<select name="protocol" id="svcProtocol">
+              <option value="http">Web 应用（HTTP / WebSocket / SSE · 自动分配独立域名）</option>
+              <option value="tcp">纯 TCP 服务（SSH / 数据库 / RDP · 桌面端加密接入）</option>
+            </select></label
+          >
+          <div id="domainPreview" class="preview-box"></div>
+          <label id="svcPortSelectWrap"
+            >本机端口（127.0.0.1）<select id="svcPortSelect"></select
+          ></label>
+          <label id="svcPortInputWrap" hidden
+            >本机端口（127.0.0.1）<input
+              type="number"
+              id="svcPortInput"
+              min="1"
+              max="65535"
+              placeholder="例如 4318"
+          /></label>
+          <label class="check" id="svcRewriteWrap"
+            ><input type="checkbox" id="svcRewrite" checked />
+            自动重写 Host / Origin 为 127.0.0.1（推荐，兼容 codeup-auto / Vite）</label
+          >
+          <label class="check"
+            ><input type="checkbox" id="svcShared" />
+            允许平台内其他已激活成员登录后访问（默认仅本人可见）</label
+          >
+          <button class="primary fill">保存服务</button>
+        </form>
+
+        <form id="editService" hidden>
+          <div id="editTarget" class="preview-box"></div>
+          <label id="editPortSelectWrap"
+            >本机端口（127.0.0.1）<select id="editPortSelect"></select
+          ></label>
+          <label id="editPortInputWrap" hidden
+            >本机端口（127.0.0.1）<input
+              type="number"
+              id="editPortInput"
+              min="1"
+              max="65535"
+          /></label>
+          <label class="check" id="editRewriteWrap"
+            ><input type="checkbox" id="editRewrite" />
+            自动重写 Host / Origin 为 127.0.0.1</label
+          >
+          <label class="check"
+            ><input type="checkbox" id="editShared" />
+            允许平台内其他已激活成员登录后访问</label
+          >
+          <button class="primary fill">保存修改</button>
+        </form>
+
+        <form id="connectTcp" hidden>
+          <div id="connectSummary" class="preview-box"></div>
+          <label
+            >本机映射端口（留空自动分配，仅监听 127.0.0.1）<input
+              type="number"
+              name="bindPort"
+              id="connectBindPort"
+              min="1"
+              max="65535"
+              placeholder="留空自动分配，或填写如 10022、13306"
+          /></label>
+          <p class="note">
+            建立后，直接用 SSH / Navicat / 远程桌面连接 127.0.0.1:&lt;映射端口&gt; 即可，全程经 443 WSS 加密中转。
+          </p>
+          <button class="primary fill">开启本地映射</button>
+        </form>
+      </dialog>
+      <div role="status" id="toast" hidden></div>
+    </main>
+    <footer>
+      <span id="buildVersion">LinkPort &nbsp; 3.0</span
+      ><span>FRP 隧道 · 邀请制 · 统一登录隔离</span>
+    </footer>
+  </body>
+</html>

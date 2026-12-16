@@ -1,0 +1,13 @@
+*
+!go.mod
+!go.sum
+!internal/
+!internal/control/**
+!internal/contract/**
+!internal/tunnel/**
+!internal/web/**
+!cmd/
+!cmd/portal/**
+!cmd/desk/**
+!README.md
+!Dockerfile

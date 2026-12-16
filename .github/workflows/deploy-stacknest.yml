@@ -1,0 +1,75 @@
+name: Build and Deploy LinkPort to StackNest
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stacknest-linkport-deploy
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Build linux/amd64 Docker image and export archive
+        run: |
+          set -euo pipefail
+          IMAGE_TAG="linkport:sha-${GITHUB_SHA::12}"
+          docker build --platform linux/amd64 -t "$IMAGE_TAG" .
+          docker save -o "$RUNNER_TEMP/linkport-linux-amd64.tar" "$IMAGE_TAG"
+          ls -lh "$RUNNER_TEMP/linkport-linux-amd64.tar"
+
+      - name: Install pinned stacknest-deploy CLI
+        env:
+          CLI_VERSION: ${{ vars.STACKNEST_CLI_VERSION || 'v1.5.3' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$CLI_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "Invalid STACKNEST_CLI_VERSION: $CLI_VERSION"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/stacknest-cli"
+          cd "$RUNNER_TEMP/stacknest-cli"
+          asset="stacknest-deploy-$CLI_VERSION-linux-amd64.tar.gz"
+          gh release download "$CLI_VERSION" --repo zby909/stack-nest-server --pattern "$asset" --pattern "$asset.sha256"
+          sha256sum --check "$asset.sha256"
+          tar -xzf "$asset"
+          ./stacknest-deploy version
+
+      - name: Upload image archive to StackNest and wait for readiness
+        env:
+          STACKNEST_URL: ${{ vars.STACKNEST_URL || 'https://stack-nest.zby909.top' }}
+          STACKNEST_DEPLOY_TOKEN: ${{ secrets.STACKNEST_DEPLOY_TOKEN }}
+        run: |
+          set -euo pipefail
+          CLI="$RUNNER_TEMP/stacknest-cli/stacknest-deploy"
+          STATUS_JSON="$("$CLI" app status --url "$STACKNEST_URL")"
+          GEN="$(printf '%s' "$STATUS_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["generation"])')"
+          CAN_UPLOAD="$(printf '%s' "$STATUS_JSON" | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("canUploadImage", False)).lower())')"
+          if [[ "$CAN_UPLOAD" != "true" ]]; then
+            echo "Target StackNest token does not allow image archive upload (canUploadImage=$CAN_UPLOAD)" >&2
+            exit 1
+          fi
+          "$CLI" app deploy \
+            --url "$STACKNEST_URL" \
+            --file "$RUNNER_TEMP/linkport-linux-amd64.tar" \
+            --expected-generation "$GEN" \
+            --timeout 75m \
+            | tee "$RUNNER_TEMP/stacknest-deployment.json"
+
+      - name: Record deployment receipt
+        if: always()
+        run: |
+          if [[ -s "$RUNNER_TEMP/stacknest-deployment.json" ]]; then
+            printf '### StackNest deployment\n\n```json\n' >> "$GITHUB_STEP_SUMMARY"
+            cat "$RUNNER_TEMP/stacknest-deployment.json" >> "$GITHUB_STEP_SUMMARY"
+            printf '\n```\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
