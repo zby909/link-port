@@ -1,4 +1,4 @@
-// Package tunnel embeds official frps and frpc services for LinkPort 3.0.
+// Package tunnel embeds official frps and frpc services for LinkPort 3.1.
 package tunnel
 
 import (
@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
@@ -26,14 +27,25 @@ import (
 	"github.com/fatedier/frp/server"
 )
 
-// Authorizer validates dynamic frpc sessions and proxy registrations against
-// LinkPort's live control-plane state.
+// Authorizer validates dynamic frpc sessions, proxy registrations, and STCP
+// data connections against LinkPort's live control-plane state.
 type Authorizer interface {
 	AuthorizeLogin(user, token, clientAddr string) (ownerKey string, ok bool, reason string)
-	AuthorizeNewProxy(user, token, proxyName, proxyType string, customDomains []string, secretKey string, allowUsers []string) (ok bool, reason string)
-	OnCloseProxy(user, token, proxyName string)
+	AuthorizeNewProxy(user, token, proxyName, proxyType string, customDomains []string, hostRewrite, sk string, allowUsers []string, clientAddr string) (ok bool, reason string)
+	OnCloseProxy(user, token, proxyName, clientAddr string)
 	AuthorizePing(user, token string) (ok bool, reason string)
 	AuthorizeWorkConn(user, token string) (ok bool, reason string)
+	AuthorizeUserConn(proxyType, proxyName, remoteAddr string) (ok bool, reason string)
+}
+
+// VhostOptions configures a single authenticated subdomain HTTP/WS/SSE proxy pass.
+type VhostOptions struct {
+	PublicScheme    string
+	Domain          string
+	StripCookieName string
+	ReservedCookies []string
+	RewriteLocal    bool
+	LocalPort       int
 }
 
 type Server struct {
@@ -45,14 +57,17 @@ type Server struct {
 	vhostAddr    string
 	controlProxy *httputil.ReverseProxy
 	vhostProxy   *httputil.ReverseProxy
+	htmlSem      chan struct{}
 
 	mu         sync.Mutex
-	conns      map[string]net.Conn            // localAddr ("127.0.0.1:port") -> conn
-	keyToAddrs map[string]map[string]struct{} // ownerKey -> set of localAddrs
-	addrToKey  map[string]string              // localAddr -> ownerKey
+	conns      map[string]net.Conn            // connTag -> conn
+	keyToAddrs map[string]map[string]struct{} // ownerKey -> set of connTags
+	addrToKey  map[string]string              // connTag -> ownerKey
 
-	cancel context.CancelFunc
-	done   chan struct{}
+	healthy  atomic.Bool
+	stopping atomic.Bool
+	cancel   context.CancelFunc
+	done     chan struct{}
 }
 
 type connTagKey struct{}
@@ -60,13 +75,21 @@ type connTagKey struct{}
 type vhostMetaKey struct{}
 
 type vhostMeta struct {
-	publicOrigin string
-	domain       string
-	reqOrigin    string
-	isHTMLProbe  bool
+	publicOrigin    string
+	publicScheme    string
+	domain          string
+	reqOrigin       string
+	rewriteLocal    bool
+	localPort       int
+	reservedCookies []string
+	isHTMLProbe     bool
+	htmlSem         chan struct{}
 }
 
-const maxRewriteHTML = 2 << 20
+const (
+	maxRewriteHTML       = 2 << 20
+	maxConcurrentHTMLRwt = 4
+)
 
 type chainedReadCloser struct {
 	io.Reader
@@ -97,46 +120,60 @@ func freeLoopbackPort() (int, error) {
 	return port, nil
 }
 
+// StartServer boots an embedded frps instance bound strictly to loopback ports
+// and wires it to the provided dynamic Authorizer via frp's HTTP plugin interface.
 func StartServer(auth Authorizer) (*Server, error) {
 	if auth == nil {
-		return nil, errors.New("authorizer is required")
+		return nil, errors.New("tunnel authorizer required")
 	}
-	pluginLn, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		return nil, fmt.Errorf("listen frp plugin: %w", err)
-	}
+
 	s := &Server{
 		auth:       auth,
-		pluginLn:   pluginLn,
+		htmlSem:    make(chan struct{}, maxConcurrentHTMLRwt),
 		conns:      make(map[string]net.Conn),
 		keyToAddrs: make(map[string]map[string]struct{}),
 		addrToKey:  make(map[string]string),
 		done:       make(chan struct{}),
 	}
+
+	pluginLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return nil, fmt.Errorf("listen frp plugin: %w", err)
+	}
+	s.pluginLn = pluginLn
 	s.pluginServer = &http.Server{
 		Handler:           http.HandlerFunc(s.handlePlugin),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
 	}
-	go func() { _ = s.pluginServer.Serve(pluginLn) }()
+	go func() {
+		_ = s.pluginServer.Serve(pluginLn)
+	}()
 
-	var svc *server.Service
-	var bindPort, vhostPort int
-	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	var (
+		svc       *server.Service
+		bindPort  int
+		vhostPort int
+		lastErr   error
+	)
+	for attempt := 0; attempt < 10; attempt++ {
 		bindPort, err = freeLoopbackPort()
 		if err != nil {
 			lastErr = err
-			continue
+			break
 		}
 		vhostPort, err = freeLoopbackPort()
-		if err != nil || vhostPort == bindPort {
+		if err != nil {
 			lastErr = err
+			break
+		}
+		if vhostPort == bindPort {
 			continue
 		}
 		cfg := &v1.ServerConfig{
 			BindAddr:         "127.0.0.1",
 			BindPort:         bindPort,
-			ProxyBindAddr:    "127.0.0.1",
 			VhostHTTPPort:    vhostPort,
 			VhostHTTPTimeout: 120,
 			Log: v1.LogConfig{
@@ -147,7 +184,10 @@ func StartServer(auth Authorizer) (*Server, error) {
 				TCPMux:                  boolPtr(true),
 				TCPMuxKeepaliveInterval: 25,
 				MaxPoolCount:            16,
-				HeartbeatTimeout:        90,
+				// Follow frp v0.72.1 TCPMux default: disable app-layer Ping timeout
+				// because frpc sets HeartbeatInterval=-1 under TCPMux and uses yamux
+				// keepalive (25s) instead.
+				HeartbeatTimeout: -1,
 			},
 			HTTPPlugins: []v1.HTTPPluginOptions{
 				{
@@ -160,6 +200,7 @@ func StartServer(auth Authorizer) (*Server, error) {
 						plugin.OpCloseProxy,
 						plugin.OpPing,
 						plugin.OpNewWorkConn,
+						plugin.OpNewUserConn,
 					},
 				},
 			},
@@ -186,7 +227,8 @@ func StartServer(auth Authorizer) (*Server, error) {
 	// Control proxy forwards /~!frp WebSocket connections to embedded frps.
 	// golang.org/x/net/websocket reports the Origin header as RemoteAddr(),
 	// so stamping a unique Origin tag per dialed control connection lets OpLogin
-	// bind ClientAddress deterministically to the exact TCP socket for instant kick.
+	// and OpNewUserConn bind ClientAddress/RemoteAddr deterministically to the
+	// exact TCP socket for per-connection STCP verification and instant kick.
 	bindTarget := &url.URL{Scheme: "http", Host: s.bindAddr}
 	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 25 * time.Second}
 	s.controlProxy = &httputil.ReverseProxy{
@@ -234,17 +276,24 @@ func StartServer(auth Authorizer) (*Server, error) {
 			p.SetURL(vhostTarget)
 			p.Out.Host = p.In.Host
 			p.SetXForwarded()
-			if proto := p.In.Header.Get("X-Forwarded-Proto"); proto != "" {
-				p.Out.Header.Set("X-Forwarded-Proto", proto)
+			meta, hasMeta := p.In.Context().Value(vhostMetaKey{}).(vhostMeta)
+			if hasMeta && meta.publicScheme != "" {
+				// Always assert the configured public scheme rather than trusting arbitrary input headers.
+				p.Out.Header.Set("X-Forwarded-Proto", meta.publicScheme)
 			} else if p.In.TLS != nil {
 				p.Out.Header.Set("X-Forwarded-Proto", "https")
 			}
 			p.Out.Header.Set("X-Forwarded-Host", p.In.Host)
 			p.Out.Header.Del("X-Relay-Public-Host")
 			p.Out.Header.Del("X-Relay-Edge-Key")
-			if meta, ok := p.In.Context().Value(vhostMetaKey{}).(vhostMeta); ok && meta.isHTMLProbe {
-				// Let Go's Transport negotiate gzip transparently so ModifyResponse
-				// receives decoded HTML without unknown encodings like br/zstd.
+
+			// Conditionally rewrite Origin to loopback ONLY after gateway source checks
+			// passed and ONLY when the incoming Origin actually matched publicOrigin.
+			if hasMeta && meta.rewriteLocal && meta.localPort > 0 && meta.reqOrigin != "" && strings.EqualFold(meta.reqOrigin, meta.publicOrigin) {
+				p.Out.Header.Set("Origin", fmt.Sprintf("http://127.0.0.1:%d", meta.localPort))
+			}
+
+			if hasMeta && meta.isHTMLProbe {
 				if p.Out.Header.Get("Range") == "" {
 					p.Out.Header.Del("Accept-Encoding")
 				}
@@ -252,7 +301,6 @@ func StartServer(auth Authorizer) (*Server, error) {
 					if cleaned, tagged := stripETagTag(inm); tagged {
 						p.Out.Header.Set("If-None-Match", cleaned)
 					} else {
-						// Invalidate pre-fix cached HTML that lacked crossorigin="use-credentials".
 						p.Out.Header.Del("If-None-Match")
 						p.Out.Header.Del("If-Modified-Since")
 					}
@@ -261,6 +309,10 @@ func StartServer(auth Authorizer) (*Server, error) {
 		},
 		ModifyResponse: modifyVhostResponse,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+				return
+			}
+			forcePrivateNoStore(w.Header())
 			http.Error(w, "本机服务暂时不可达，请确认目标端口已启动", http.StatusBadGateway)
 		},
 	}
@@ -272,23 +324,83 @@ func StartServer(auth Authorizer) (*Server, error) {
 		svc.Run(ctx)
 	}()
 
-	// Wait briefly until frps vhost and control ports accept connections.
-	deadline := time.Now().Add(3 * time.Second)
+	// Wait until embedded frps control, vhost, and plugin listeners are all accepting.
+	ready := false
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		c1, e1 := net.DialTimeout("tcp4", s.bindAddr, 200*time.Millisecond)
-		c2, e2 := net.DialTimeout("tcp4", s.vhostAddr, 200*time.Millisecond)
-		if e1 == nil {
-			_ = c1.Close()
+		if s.probeOnce() {
+			ready = true
+			break
 		}
-		if e2 == nil {
-			_ = c2.Close()
-		}
-		if e1 == nil && e2 == nil {
-			return s, nil
-		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(25 * time.Millisecond)
 	}
+	if !ready {
+		_ = s.Close()
+		return nil, errors.New("embedded frps listeners failed to start within 5s")
+	}
+	s.healthy.Store(true)
+	go s.monitorHealth(ctx)
 	return s, nil
+}
+
+func (s *Server) probeOnce() bool {
+	if s.stopping.Load() {
+		return false
+	}
+	c1, e1 := net.DialTimeout("tcp4", s.bindAddr, 250*time.Millisecond)
+	if e1 != nil {
+		return false
+	}
+	_ = c1.Close()
+
+	c2, e2 := net.DialTimeout("tcp4", s.vhostAddr, 250*time.Millisecond)
+	if e2 != nil {
+		return false
+	}
+	_ = c2.Close()
+
+	resp, err := (&http.Client{Timeout: 300 * time.Millisecond}).Get("http://" + s.pluginLn.Addr().String() + "/_internal/healthz")
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
+func (s *Server) monitorHealth(ctx context.Context) {
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			s.healthy.Store(false)
+			return
+		case <-s.done:
+			s.healthy.Store(false)
+			return
+		case <-ticker.C:
+			// Check vhost + plugin health without opening spurious half-open connections
+			// against frps control bindPort on every external /healthz request.
+			ok := !s.stopping.Load()
+			if ok {
+				if c, err := net.DialTimeout("tcp4", s.vhostAddr, 300*time.Millisecond); err != nil {
+					ok = false
+				} else {
+					_ = c.Close()
+				}
+			}
+			if ok {
+				resp, err := (&http.Client{Timeout: 300 * time.Millisecond}).Get("http://" + s.pluginLn.Addr().String() + "/_internal/healthz")
+				if err != nil || resp.StatusCode != http.StatusOK {
+					ok = false
+				}
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+			}
+			s.healthy.Store(ok)
+		}
+	}
 }
 
 func (s *Server) trackConn(tag string, raw net.Conn) net.Conn {
@@ -299,22 +411,20 @@ func (s *Server) trackConn(tag string, raw net.Conn) net.Conn {
 	return tc
 }
 
-func (s *Server) bindConn(ownerKey, clientAddr string) {
+// bindConn enforces a strict 1:1 immutable ownership binding for each tracked
+// control WebSocket transport. It fails if clientAddr is unknown or already
+// bound to a different ownerKey.
+func (s *Server) bindConn(ownerKey, clientAddr string) bool {
 	if ownerKey == "" || clientAddr == "" {
-		return
+		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.conns[clientAddr]; !ok {
-		return
+		return false
 	}
 	if prev := s.addrToKey[clientAddr]; prev != "" && prev != ownerKey {
-		if set := s.keyToAddrs[prev]; set != nil {
-			delete(set, clientAddr)
-			if len(set) == 0 {
-				delete(s.keyToAddrs, prev)
-			}
-		}
+		return false
 	}
 	set := s.keyToAddrs[ownerKey]
 	if set == nil {
@@ -323,6 +433,22 @@ func (s *Server) bindConn(ownerKey, clientAddr string) {
 	}
 	set[clientAddr] = struct{}{}
 	s.addrToKey[clientAddr] = ownerKey
+	return true
+}
+
+// OwnerForConn returns the authenticated ownerKey bound to a tracked gateway
+// connection tag (used by OpNewUserConn for per-connection STCP verification).
+func (s *Server) OwnerForConn(clientAddr string) (string, bool) {
+	if clientAddr == "" {
+		return "", false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, alive := s.conns[clientAddr]; !alive {
+		return "", false
+	}
+	key, ok := s.addrToKey[clientAddr]
+	return key, ok && key != ""
 }
 
 func (s *Server) untrackConn(addr string) {
@@ -364,22 +490,28 @@ func (s *Server) ServeControl(w http.ResponseWriter, r *http.Request) {
 
 // ServeVhost proxies an already-authenticated HTTP/WS/SSE request to the target
 // custom domain registered on embedded frps, stripping the gateway auth cookie.
-func (s *Server) ServeVhost(w http.ResponseWriter, r *http.Request, publicScheme, domain, stripCookieName string) {
-	if publicScheme == "" {
-		publicScheme = "https"
+func (s *Server) ServeVhost(w http.ResponseWriter, r *http.Request, opts VhostOptions) {
+	scheme := opts.PublicScheme
+	if scheme == "" {
+		scheme = "https"
 	}
 	meta := vhostMeta{
-		publicOrigin: publicScheme + "://" + domain,
-		domain:       domain,
-		reqOrigin:    strings.TrimSpace(r.Header.Get("Origin")),
+		publicOrigin:    scheme + "://" + opts.Domain,
+		publicScheme:    scheme,
+		domain:          opts.Domain,
+		reqOrigin:       strings.TrimSpace(r.Header.Get("Origin")),
+		rewriteLocal:    opts.RewriteLocal,
+		localPort:       opts.LocalPort,
+		reservedCookies: opts.ReservedCookies,
 		isHTMLProbe: r.Method == http.MethodGet &&
-			!strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
+			!IsWebSocketUpgrade(r) &&
 			strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html"),
+		htmlSem: s.htmlSem,
 	}
 	clone := r.Clone(context.WithValue(r.Context(), vhostMetaKey{}, meta))
-	clone.Host = domain
-	if stripCookieName != "" {
-		stripCookie(clone.Header, stripCookieName)
+	clone.Host = opts.Domain
+	if opts.StripCookieName != "" {
+		stripCookie(clone.Header, opts.StripCookieName)
 	}
 	s.vhostProxy.ServeHTTP(w, clone)
 }
@@ -390,9 +522,16 @@ func modifyVhostResponse(res *http.Response) error {
 		return nil
 	}
 
-	// 1. Reconcile CORS response headers when frpc rewrote Origin to loopback
-	// (e.g. http://127.0.0.1:4318) or when same-origin crossorigin="use-credentials"
-	// sends Origin: https://<subdomain>.
+	// 1. Always protect authenticated private subdomain responses from shared CDN
+	// caches and upstream Clear-Site-Data / reserved cookie tampering.
+	if res.StatusCode != http.StatusSwitchingProtocols {
+		forcePrivateNoStore(res.Header)
+	}
+	sanitizeSubdomainSetCookies(res.Header, meta.domain, meta.reservedCookies)
+
+	// 2. Reconcile CORS response headers when loopback Origin rewriting was active
+	// (including backward compatibility for older frpc clients) or when same-origin
+	// crossorigin="use-credentials" sent Origin: https://<subdomain>.
 	acao := strings.TrimSpace(res.Header.Get("Access-Control-Allow-Origin"))
 	sameOriginReq := meta.reqOrigin != "" && strings.EqualFold(meta.reqOrigin, meta.publicOrigin)
 	if isLoopbackOrigin(acao) {
@@ -410,14 +549,17 @@ func modifyVhostResponse(res *http.Response) error {
 		appendVary(res.Header, "Origin")
 	}
 
-	// 2. Rewrite absolute loopback redirect Location headers back to the public subdomain.
-	if loc := res.Header.Get("Location"); loc != "" {
-		if fixed, changed := rewriteLoopbackLocation(loc, meta.publicOrigin); changed {
-			res.Header.Set("Location", fixed)
+	// 3. Rewrite absolute loopback redirect Location headers back to the public
+	// subdomain when RewriteLocal compatibility mode is enabled.
+	if meta.rewriteLocal {
+		if loc := res.Header.Get("Location"); loc != "" {
+			if fixed, changed := rewriteLoopbackLocation(loc, meta.publicOrigin); changed {
+				res.Header.Set("Location", fixed)
+			}
 		}
 	}
 
-	// 3. For 304 Not Modified on HTML probes, keep ETag tagged consistently.
+	// 4. For 304 Not Modified on HTML probes, keep ETag tagged consistently.
 	if res.StatusCode == http.StatusNotModified && meta.isHTMLProbe {
 		if etag := res.Header.Get("ETag"); etag != "" {
 			res.Header.Set("ETag", tagETag(etag))
@@ -425,18 +567,36 @@ func modifyVhostResponse(res *http.Response) error {
 		return nil
 	}
 
-	// 4. For HTML documents, upgrade same-origin CORS/module tags to
+	// 5. For full 200 OK HTML documents (never 206 Partial Content / Content-Range
+	// / no-transform), upgrade same-origin CORS/module tags to
 	// crossorigin="use-credentials" so Safari/iOS WebKit sends __Host-lp-app.
-	if res.Request.Method != http.MethodGet || res.StatusCode < 200 || res.StatusCode >= 300 {
+	if res.Request.Method != http.MethodGet || res.StatusCode != http.StatusOK {
 		return nil
 	}
-	mediaType, _, err := mime.ParseMediaType(res.Header.Get("Content-Type"))
+	if res.Header.Get("Content-Range") != "" || hasHeaderToken(res.Header.Values("Cache-Control"), "no-transform") {
+		return nil
+	}
+	mediaType, params, err := mime.ParseMediaType(res.Header.Get("Content-Type"))
 	if err != nil || !strings.EqualFold(mediaType, "text/html") {
+		return nil
+	}
+	if cs := strings.ToLower(strings.TrimSpace(params["charset"])); cs != "" && cs != "utf-8" && cs != "utf8" && cs != "us-ascii" && cs != "iso-8859-1" {
 		return nil
 	}
 	enc := strings.ToLower(strings.TrimSpace(res.Header.Get("Content-Encoding")))
 	if enc != "" && enc != "identity" && enc != "gzip" {
 		return nil
+	}
+
+	// Non-blocking concurrency budget acquired BEFORE buffering body to protect
+	// small containers (256 MiB) from HTML burst OOM.
+	if meta.htmlSem != nil {
+		select {
+		case meta.htmlSem <- struct{}{}:
+			defer func() { <-meta.htmlSem }()
+		default:
+			return nil
+		}
 	}
 
 	origBody := res.Body
@@ -471,7 +631,7 @@ func modifyVhostResponse(res *http.Response) error {
 		decompressed = true
 	}
 
-	rewritten, changed := rewriteHTMLCredentials(rawHTML, meta.domain)
+	rewritten, changed := rewriteHTMLCredentials(rawHTML, meta.publicScheme, meta.domain)
 	if etag := res.Header.Get("ETag"); etag != "" {
 		res.Header.Set("ETag", tagETag(etag))
 	}
@@ -481,23 +641,21 @@ func modifyVhostResponse(res *http.Response) error {
 		res.Header.Set("Content-Length", strconv.Itoa(len(rewritten)))
 		res.Header.Del("Content-Encoding")
 		res.Header.Del("Transfer-Encoding")
+		res.Header.Del("Content-MD5")
 		return nil
 	}
 	res.Body = io.NopCloser(bytes.NewReader(prefix))
 	return nil
 }
 
-// Healthy verifies embedded frps listeners are responsive.
+// Healthy reports cached readiness of embedded frps and its plugin server.
 func (s *Server) Healthy() bool {
-	c, err := net.DialTimeout("tcp4", s.vhostAddr, 300*time.Millisecond)
-	if err != nil {
-		return false
-	}
-	_ = c.Close()
-	return true
+	return !s.stopping.Load() && s.healthy.Load()
 }
 
 func (s *Server) Close() error {
+	s.stopping.Store(true)
+	s.healthy.Store(false)
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -524,6 +682,11 @@ func (s *Server) Close() error {
 }
 
 func (s *Server) handlePlugin(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && r.URL.Path == "/_internal/healthz" {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+		return
+	}
 	if r.Method != http.MethodPost || r.URL.Path != "/authorize" {
 		http.NotFound(w, r)
 		return
@@ -549,13 +712,27 @@ func (s *Server) handlePlugin(w http.ResponseWriter, r *http.Request) {
 			writePluginResp(w, false, reason)
 			return
 		}
-		s.bindConn(ownerKey, c.ClientAddress)
-		writePluginResp(w, true, "")
+		if !s.bindConn(ownerKey, c.ClientAddress) {
+			writePluginResp(w, false, "untracked or conflicting control connection")
+			return
+		}
+		// Inject a server-owned per-connection identifier into Login Metas so
+		// subsequent NewProxy/CloseProxy callbacks distinguish distinct physical
+		// connections even when frpc reuses RunID across internal reconnects.
+		if c.Metas == nil {
+			c.Metas = map[string]string{}
+		}
+		c.Metas["lp_conn_id"] = c.ClientAddress
+		writePluginRespModified(w, c)
 	case plugin.OpNewProxy:
 		var c plugin.NewProxyContent
 		if json.Unmarshal(req.Content, &c) != nil {
 			writePluginResp(w, false, "invalid proxy payload")
 			return
+		}
+		connID := c.User.Metas["lp_conn_id"]
+		if connID == "" {
+			connID = c.User.RunID
 		}
 		ok, reason := s.auth.AuthorizeNewProxy(
 			c.User.User,
@@ -563,14 +740,20 @@ func (s *Server) handlePlugin(w http.ResponseWriter, r *http.Request) {
 			c.ProxyName,
 			c.ProxyType,
 			c.CustomDomains,
+			c.HostHeaderRewrite,
 			c.Sk,
 			c.AllowUsers,
+			connID,
 		)
 		writePluginResp(w, ok, reason)
 	case plugin.OpCloseProxy:
 		var c plugin.CloseProxyContent
 		if json.Unmarshal(req.Content, &c) == nil {
-			s.auth.OnCloseProxy(c.User.User, c.User.Metas["token"], c.ProxyName)
+			connID := c.User.Metas["lp_conn_id"]
+			if connID == "" {
+				connID = c.User.RunID
+			}
+			s.auth.OnCloseProxy(c.User.User, c.User.Metas["token"], c.ProxyName, connID)
 		}
 		writePluginResp(w, true, "")
 	case plugin.OpPing:
@@ -589,6 +772,14 @@ func (s *Server) handlePlugin(w http.ResponseWriter, r *http.Request) {
 		}
 		ok, reason := s.auth.AuthorizeWorkConn(c.User.User, c.User.Metas["token"])
 		writePluginResp(w, ok, reason)
+	case plugin.OpNewUserConn:
+		var c plugin.NewUserConnContent
+		if json.Unmarshal(req.Content, &c) != nil {
+			writePluginResp(w, false, "invalid user conn payload")
+			return
+		}
+		ok, reason := s.auth.AuthorizeUserConn(c.ProxyType, c.ProxyName, c.RemoteAddr)
+		writePluginResp(w, ok, reason)
 	default:
 		writePluginResp(w, false, "unsupported operation")
 	}
@@ -603,6 +794,10 @@ func writePluginResp(w http.ResponseWriter, ok bool, reason string) {
 		return
 	}
 	_ = json.NewEncoder(w).Encode(plugin.Response{Unchange: true})
+}
+
+func writePluginRespModified(w http.ResponseWriter, content any) {
+	_ = json.NewEncoder(w).Encode(plugin.Response{Reject: false, Unchange: false, Content: content})
 }
 
 // stripCookie removes only the named gateway cookie from Cookie headers while

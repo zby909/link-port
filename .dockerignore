@@ -4,6 +4,8 @@
 !internal/
 !internal/control/**
 !internal/contract/**
+!internal/credential/**
+!internal/desktop/**
 !internal/tunnel/**
 !internal/web/**
 !cmd/

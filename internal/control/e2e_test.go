@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,8 +24,12 @@ import (
 // TestEndToEndFRPHTTPAndTCP exercises the real embedded frps + frpc data plane:
 // 1. Native Host dynamic subdomain routing (as provided by upgraded StackNest)
 // 2. Mandatory SSO login bridge -> per-subdomain __Host-lp-app cookie -> cookie stripping
-// 3. Full-stack HTTP methods (GET/PUT/DELETE/POST) + SSE streaming + codeup-auto Host/Origin guard
-// 4. Pure TCP forwarding (STCP over WebSocket) + unauthorized member rejection + instant admin revoke
+// 3. Full-stack HTTP methods (GET/PUT/DELETE/POST), strict CSRF/WebSocket Origin guard
+//    BEFORE reaching localApp, Cache-Control: private, no-store, Set-Cookie sanitization,
+//    206 HTML passthrough, and streaming SSE instant cancellation on revoke
+// 4. Shared pure TCP (STCP over WebSocket) via linkport_loopback Visitor Plugin:
+//    multi-member isolation (revoking Bob severs Bob immediately without touching Alice),
+//    fixed-port bind conflict error, and admin stop severing Alice's open TCP socket
 func TestEndToEndFRPHTTPAndTCP(t *testing.T) {
 	const adminKey = "super-secret-admin-key-987654321"
 	const memberPass = "member-password-123456"
@@ -49,7 +55,7 @@ func TestEndToEndFRPHTTPAndTCP(t *testing.T) {
 	defer portalSrv.Close()
 
 	portalURL := portalSrv.URL
-	if err := gate.configure(portalURL, "example.test", "lp-", "", "", true); err != nil {
+	if err := gate.ConfigureTestHTTP(portalURL, "example.test", "lp-"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -93,20 +99,21 @@ func TestEndToEndFRPHTTPAndTCP(t *testing.T) {
 	apiCall("admin", "invite", contract.Input{Name: "bob@co.test", Handle: "bob", AllowAllPorts: true}, 200, &inv)
 	apiCall("bob", "login", contract.Input{Name: "bob@co.test", Password: memberPass, Code: inv.Code}, 200, nil)
 
-	// 2. Start a local "codeup-auto"-like HTTP server enforcing strict loopback Host & Origin + SSE.
+	// 2. Start a local "codeup-auto"-like HTTP server enforcing strict loopback Host & Origin + streaming SSE.
 	var localPort int
+	var mutationHits atomic.Int64
 	localApp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		wantHost := fmt.Sprintf("127.0.0.1:%d", localPort)
 		if r.Host != wantHost {
 			http.Error(w, "bad host: "+r.Host, http.StatusForbidden)
 			return
 		}
-		// Ensure gateway cookie was stripped while app cookie survived.
 		if strings.Contains(r.Header.Get("Cookie"), appCookieName) {
 			http.Error(w, "gateway cookie leaked!", http.StatusInternalServerError)
 			return
 		}
 		if r.Method != "GET" {
+			mutationHits.Add(1)
 			wantOrigin := "http://" + wantHost
 			if r.Header.Get("Origin") != wantOrigin {
 				http.Error(w, "bad origin: "+r.Header.Get("Origin"), http.StatusForbidden)
@@ -120,17 +127,26 @@ func TestEndToEndFRPHTTPAndTCP(t *testing.T) {
 		switch r.URL.Path {
 		case "/":
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "public, max-age=3600")
 			w.Header().Set("ETag", `W/"demo-1"`)
+			w.Header().Add("Set-Cookie", "app_sid=biz-123; Domain=example.test; Path=/")
+			w.Header().Add("Set-Cookie", appCookieName+"=spoofed; Path=/")
 			_, _ = io.WriteString(w, `<!doctype html><html><head>`+
 				`<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />`+
 				`<script type="module" crossorigin src="/assets/app.js"></script>`+
 				`<link rel="stylesheet" crossorigin href="/assets/app.css">`+
 				`</head><body><div id="root"></div></body></html>`)
+		case "/partial":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = io.WriteString(w, `<script type="module" crossorigin src="/assets/app.js"></script>`)
 		case "/api/stream":
 			w.Header().Set("Content-Type", "text/event-stream")
 			flusher := w.(http.Flusher)
 			fmt.Fprint(w, "event: tick\ndata: hello-sse\n\n")
 			flusher.Flush()
+			// Hold open until gateway cancels the request context!
+			<-r.Context().Done()
 		default:
 			appCookie := ""
 			if c, err := r.Cookie("app_sid"); err == nil {
@@ -154,7 +170,7 @@ func TestEndToEndFRPHTTPAndTCP(t *testing.T) {
 		t.Fatalf("unexpected domain %s", webSvc.Domain)
 	}
 	var webGrant contract.Grant
-	apiCall("alice", "claim", contract.Input{ID: webSvc.ID, Port: localPort}, 200, &webGrant)
+	apiCall("alice", "claim", contract.Input{ID: webSvc.ID, Port: localPort, ControlRevision: webSvc.ControlRevision}, 200, &webGrant)
 
 	webPub, err := tunnel.StartPublisher(tunnel.PublishOptions{
 		PortalURL:    portalURL,
@@ -250,7 +266,7 @@ func TestEndToEndFRPHTTPAndTCP(t *testing.T) {
 		t.Fatal("missing subdomain auth cookie")
 	}
 
-	// 4e. Test GET, PUT, DELETE, POST through real FRP tunnel with Host/Origin rewrite & cookie stripping!
+	// 4e. Test GET, PUT, DELETE, POST through real FRP tunnel with conditional gateway Origin rewrite!
 	publicOrigin := "http://" + webSvc.Domain
 	for _, method := range []string{"GET", "PUT", "DELETE", "POST"} {
 		r, _ := http.NewRequest(method, portalURL+"/api/items/1", strings.NewReader(`{"x":1}`))
@@ -275,9 +291,88 @@ func TestEndToEndFRPHTTPAndTCP(t *testing.T) {
 		if gotACAC := resp.Header.Get("Access-Control-Allow-Credentials"); gotACAC != "true" {
 			t.Fatalf("%s ACAC mismatch: got %q want true", method, gotACAC)
 		}
+		if cc := resp.Header.Get("Cache-Control"); cc != "private, no-store" {
+			t.Fatalf("%s expected Cache-Control private, no-store, got %q", method, cc)
+		}
 	}
 
-	// 4e2. Verify Vite HTML crossorigin rewrite, ETag tagging, and loopback ACAO stripping.
+	// 4e1. Cross-origin POST, headerless POST, cross-origin WebSocket upgrade, and GET logout
+	// MUST be rejected BEFORE reaching localApp!
+	hitsBefore := mutationHits.Load()
+	rCSRF, _ := http.NewRequest("POST", portalURL+"/api/items/1", strings.NewReader(`{"evil":true}`))
+	rCSRF.Host = webSvc.Domain
+	rCSRF.Header.Set("Origin", "https://evil.example")
+	rCSRF.Header.Set("Content-Type", "application/json")
+	rCSRF.AddCookie(appCookie)
+	respCSRF, err := noRedirect.Do(rCSRF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respCSRF.Body.Close()
+	if respCSRF.StatusCode != 403 {
+		t.Fatalf("expected 403 for cross-origin POST, got %d", respCSRF.StatusCode)
+	}
+
+	// Mutating POST missing Origin, Sec-Fetch-Site, and Referer must be rejected (403).
+	rNoOrig, _ := http.NewRequest("POST", portalURL+"/api/items/1", strings.NewReader(`{"noOrigin":true}`))
+	rNoOrig.Host = webSvc.Domain
+	rNoOrig.Header.Set("Content-Type", "application/json")
+	rNoOrig.AddCookie(appCookie)
+	respNoOrig, err := noRedirect.Do(rNoOrig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respNoOrig.Body.Close()
+	if respNoOrig.StatusCode != 403 {
+		t.Fatalf("expected 403 for headerless mutating POST, got %d", respNoOrig.StatusCode)
+	}
+	if mutationHits.Load() != hitsBefore {
+		t.Fatal("rejected POST reached localApp instead of being blocked at gateway")
+	}
+
+	// Cross-origin GET must NOT have its Origin rewritten to loopback (so localApp does NOT echo loopback ACAO).
+	rCrossGet, _ := http.NewRequest("GET", portalURL+"/api/items/1", nil)
+	rCrossGet.Host = webSvc.Domain
+	rCrossGet.Header.Set("Origin", "https://evil.example")
+	rCrossGet.AddCookie(appCookie)
+	respCrossGet, err := noRedirect.Do(rCrossGet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respCrossGet.Body.Close()
+	if gotACAO := respCrossGet.Header.Get("Access-Control-Allow-Origin"); gotACAO != "" {
+		t.Fatalf("cross-origin GET received unexpected ACAO=%q", gotACAO)
+	}
+
+	// Subdomain logout requires POST + same-origin.
+	rLogoutGet, _ := http.NewRequest("GET", portalURL+authLogoutPath, nil)
+	rLogoutGet.Host = webSvc.Domain
+	rLogoutGet.AddCookie(appCookie)
+	respLogoutGet, err := noRedirect.Do(rLogoutGet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respLogoutGet.Body.Close()
+	if respLogoutGet.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for GET logout, got %d", respLogoutGet.StatusCode)
+	}
+
+	rWS, _ := http.NewRequest("GET", portalURL+"/ws", nil)
+	rWS.Host = webSvc.Domain
+	rWS.Header.Set("Connection", "Upgrade")
+	rWS.Header.Set("Upgrade", "websocket")
+	rWS.Header.Set("Origin", "https://evil.example")
+	rWS.AddCookie(appCookie)
+	respWS, err := noRedirect.Do(rWS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respWS.Body.Close()
+	if respWS.StatusCode != 403 {
+		t.Fatalf("expected 403 for cross-origin WebSocket upgrade, got %d", respWS.StatusCode)
+	}
+
+	// 4e2. Verify Vite HTML crossorigin rewrite, ETag tagging, Cache-Control, and Set-Cookie sanitization.
 	rHTML, _ := http.NewRequest("GET", portalURL+"/", nil)
 	rHTML.Host = webSvc.Domain
 	rHTML.Header.Set("Accept", "text/html")
@@ -302,39 +397,84 @@ func TestEndToEndFRPHTTPAndTCP(t *testing.T) {
 	if gotETag := respHTML.Header.Get("ETag"); gotETag != `W/"demo-1-lpcred1"` {
 		t.Fatalf("unexpected ETag: %q", gotETag)
 	}
+	if cc := respHTML.Header.Get("Cache-Control"); cc != "private, no-store" {
+		t.Fatalf("expected private, no-store on HTML, got %q", cc)
+	}
 	if gotACAO := respHTML.Header.Get("Access-Control-Allow-Origin"); gotACAO != "" {
 		t.Fatalf("loopback ACAO leaked on non-Origin GET: %q", gotACAO)
 	}
+	// Verify Set-Cookie sanitization dropped spoofed gateway cookie and stripped parent Domain=example.test!
+	for _, sc := range respHTML.Header.Values("Set-Cookie") {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(sc)), strings.ToLower(appCookieName)+"=") {
+			t.Fatalf("spoofed gateway Set-Cookie was not dropped: %q", sc)
+		}
+		if strings.Contains(strings.ToLower(sc), "domain=") {
+			t.Fatalf("cross-subdomain Set-Cookie Domain attribute was not stripped: %q", sc)
+		}
+	}
 
-	// Cross-origin request must not receive loopback ACAO.
-	rEvil, _ := http.NewRequest("GET", portalURL+"/api/items/1", nil)
-	rEvil.Host = webSvc.Domain
-	rEvil.Header.Set("Origin", "https://evil.example")
-	rEvil.AddCookie(appCookie)
-	respEvil, err := noRedirect.Do(rEvil)
+	// 4e3. 206 Partial Content HTML must NOT be rewritten.
+	rPart, _ := http.NewRequest("GET", portalURL+"/partial", nil)
+	rPart.Host = webSvc.Domain
+	rPart.AddCookie(appCookie)
+	respPart, err := noRedirect.Do(rPart)
 	if err != nil {
 		t.Fatal(err)
 	}
-	respEvil.Body.Close()
-	if gotACAO := respEvil.Header.Get("Access-Control-Allow-Origin"); gotACAO != "" {
-		t.Fatalf("loopback ACAO leaked to cross-origin caller: %q", gotACAO)
+	partBytes, _ := io.ReadAll(respPart.Body)
+	respPart.Body.Close()
+	if respPart.StatusCode != 206 || strings.Contains(string(partBytes), "use-credentials") {
+		t.Fatalf("206 HTML should pass through untouched, got %d %s", respPart.StatusCode, string(partBytes))
 	}
 
-	// 4f. Test SSE streaming through real FRP tunnel!
+	// 4f. Streaming SSE stays open and is IMMEDIATELY canceled when service is stopped!
+	sseClient := &http.Client{Timeout: 8 * time.Second}
 	rSSE, _ := http.NewRequest("GET", portalURL+"/api/stream", nil)
 	rSSE.Host = webSvc.Domain
 	rSSE.AddCookie(appCookie)
-	respSSE, err := noRedirect.Do(rSSE)
+	respSSE, err := sseClient.Do(rSSE)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sseLine, _ := io.ReadAll(respSSE.Body)
-	respSSE.Body.Close()
-	if respSSE.StatusCode != 200 || !strings.Contains(string(sseLine), "hello-sse") {
-		t.Fatalf("SSE failed: %d %q", respSSE.StatusCode, string(sseLine))
+	defer respSSE.Body.Close()
+	if respSSE.StatusCode != 200 {
+		t.Fatalf("SSE failed: %d", respSSE.StatusCode)
+	}
+	sseReader := bufio.NewReader(respSSE.Body)
+	line1, err := sseReader.ReadString('\n')
+	line2, err2 := sseReader.ReadString('\n')
+	if err != nil || err2 != nil || !strings.Contains(line1+line2, "hello-sse") {
+		t.Fatalf("SSE initial event failed: %q %q (%v %v)", line1, line2, err, err2)
 	}
 
-	// 5. Pure TCP (STCP over WebSocket) E2E!
+	// Admin stops web service -> active SSE stream must terminate immediately (well under 2s)!
+	sseDone := make(chan error, 1)
+	go func() {
+		_, rerr := io.Copy(io.Discard, sseReader)
+		sseDone <- rerr
+	}()
+	apiCall("admin", "stop", contract.Input{ID: webSvc.ID}, 200, nil)
+	select {
+	case <-sseDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("active SSE stream was NOT immediately canceled after admin stop")
+	}
+
+	// Next HTTP request after admin stop returns 503.
+	rAfter, _ := http.NewRequest("GET", portalURL+"/api/items/1", nil)
+	rAfter.Host = webSvc.Domain
+	rAfter.AddCookie(appCookie)
+	respAfter, err := noRedirect.Do(rAfter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respAfter.Body.Close()
+	if respAfter.StatusCode != 503 {
+		t.Fatalf("expected 503 after admin stop, got %d", respAfter.StatusCode)
+	}
+
+	// 5. Shared Pure TCP (STCP over WebSocket) via linkport_loopback Visitor Plugin:
+	//    test multi-member isolation, fixed-port conflict, Bob revoke, and Admin stop!
 	echoLn, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -358,9 +498,9 @@ func TestEndToEndFRPHTTPAndTCP(t *testing.T) {
 	tcpPort := echoLn.Addr().(*net.TCPAddr).Port
 
 	var tcpSvc contract.Service
-	apiCall("alice", "create", contract.Input{Alias: "ssh", Protocol: "tcp", Port: tcpPort}, 200, &tcpSvc)
+	apiCall("alice", "create", contract.Input{Alias: "ssh", Protocol: "tcp", Port: tcpPort, Shared: true}, 200, &tcpSvc)
 	var tcpGrant contract.Grant
-	apiCall("alice", "claim", contract.Input{ID: tcpSvc.ID, Port: tcpPort}, 200, &tcpGrant)
+	apiCall("alice", "claim", contract.Input{ID: tcpSvc.ID, Port: tcpPort, ControlRevision: tcpSvc.ControlRevision}, 200, &tcpGrant)
 
 	tcpPub, err := tunnel.StartPublisher(tunnel.PublishOptions{
 		PortalURL:  portalURL,
@@ -378,62 +518,118 @@ func TestEndToEndFRPHTTPAndTCP(t *testing.T) {
 	}
 	defer tcpPub.Stop()
 
-	// Bob cannot connect to alice's private TCP service.
-	apiCall("bob", "connect", contract.Input{ID: tcpSvc.ID}, 403, nil)
+	// Both Alice and Bob obtain distinct STCP visitor grants for the shared TCP service.
+	var aliceVisGrant, bobVisGrant contract.VisitorGrant
+	apiCall("alice", "connect", contract.Input{ID: tcpSvc.ID}, 200, &aliceVisGrant)
+	apiCall("bob", "connect", contract.Input{ID: tcpSvc.ID}, 200, &bobVisGrant)
 
-	// Alice connects as visitor and maps to an auto-allocated loopback port.
-	var visGrant contract.VisitorGrant
-	apiCall("alice", "connect", contract.Input{ID: tcpSvc.ID}, 200, &visGrant)
-
-	vis, err := tunnel.StartVisitor(tunnel.VisitorOptions{
+	aliceVis, err := tunnel.StartVisitor(tunnel.VisitorOptions{
 		PortalURL:  portalURL,
-		GrantID:    visGrant.GrantID,
+		GrantID:    aliceVisGrant.GrantID,
 		ServiceID:  tcpSvc.ID,
-		FRPUser:    visGrant.FRPUser,
-		FRPToken:   visGrant.FRPToken,
-		ServerUser: visGrant.ServerUser,
-		ServerName: visGrant.ServerName,
-		SecretKey:  visGrant.SecretKey,
+		FRPUser:    aliceVisGrant.FRPUser,
+		FRPToken:   aliceVisGrant.FRPToken,
+		ServerUser: aliceVisGrant.ServerUser,
+		ServerName: aliceVisGrant.ServerName,
+		SecretKey:  aliceVisGrant.SecretKey,
 		BindPort:   0,
 	})
 	if err != nil {
-		t.Fatalf("start tcp visitor: %v", err)
+		t.Fatalf("start alice tcp visitor: %v", err)
 	}
-	defer vis.Stop()
+	defer aliceVis.Stop()
 
-	bindAddr := vis.Status().BindAddr
-	conn, err := net.DialTimeout("tcp4", bindAddr, 3*time.Second)
+	// Verify fixed-port bind conflict returns an immediate error (zero TOCTOU race)!
+	_, busyPortStr, _ := net.SplitHostPort(aliceVis.Status().BindAddr)
+	var busyPort int
+	_, _ = fmt.Sscanf(busyPortStr, "%d", &busyPort)
+	if badVis, err := tunnel.StartVisitor(tunnel.VisitorOptions{
+		PortalURL:  portalURL,
+		GrantID:    bobVisGrant.GrantID,
+		ServiceID:  tcpSvc.ID,
+		FRPUser:    bobVisGrant.FRPUser,
+		FRPToken:   bobVisGrant.FRPToken,
+		ServerUser: bobVisGrant.ServerUser,
+		ServerName: bobVisGrant.ServerName,
+		SecretKey:  bobVisGrant.SecretKey,
+		BindPort:   busyPort,
+	}); err == nil {
+		badVis.Stop()
+		t.Fatalf("expected fixed-port bind conflict error on port %d", busyPort)
+	}
+
+	bobVis, err := tunnel.StartVisitor(tunnel.VisitorOptions{
+		PortalURL:  portalURL,
+		GrantID:    bobVisGrant.GrantID,
+		ServiceID:  tcpSvc.ID,
+		FRPUser:    bobVisGrant.FRPUser,
+		FRPToken:   bobVisGrant.FRPToken,
+		ServerUser: bobVisGrant.ServerUser,
+		ServerName: bobVisGrant.ServerName,
+		SecretKey:  bobVisGrant.SecretKey,
+		BindPort:   0,
+	})
 	if err != nil {
-		t.Fatalf("dial local STCP visitor %s: %v", bindAddr, err)
+		t.Fatalf("start bob tcp visitor: %v", err)
 	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
-	_, _ = fmt.Fprintln(conn, "ping-through-stacknest-wss")
-	reply, err := bufio.NewReader(conn).ReadString('\n')
-	if err != nil || strings.TrimSpace(reply) != "ECHO:ping-through-stacknest-wss" {
-		t.Fatalf("unexpected TCP echo reply: %q err=%v", reply, err)
-	}
+	defer bobVis.Stop()
 
-	// 6. Admin stops the web service -> next HTTP request is immediately denied (503).
-	apiCall("admin", "stop", contract.Input{ID: webSvc.ID}, 200, nil)
-	rAfter, _ := http.NewRequest("GET", portalURL+"/api/items/1", nil)
-	rAfter.Host = webSvc.Domain
-	rAfter.AddCookie(appCookie)
-	respAfter, err := noRedirect.Do(rAfter)
+	// Open active TCP connections for BOTH Alice and Bob.
+	aliceConn, err := net.DialTimeout("tcp4", aliceVis.Status().BindAddr, 3*time.Second)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("dial alice STCP visitor: %v", err)
 	}
-	respAfter.Body.Close()
-	if respAfter.StatusCode != 503 {
-		t.Fatalf("expected 503 after admin stop, got %d", respAfter.StatusCode)
+	defer aliceConn.Close()
+	bobConn, err := net.DialTimeout("tcp4", bobVis.Status().BindAddr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial bob STCP visitor: %v", err)
+	}
+	defer bobConn.Close()
+
+	aliceReader := bufio.NewReader(aliceConn)
+	bobReader := bufio.NewReader(bobConn)
+	_ = aliceConn.SetDeadline(time.Now().Add(4 * time.Second))
+	_, _ = fmt.Fprintln(aliceConn, "alice-ping")
+	if reply, err := aliceReader.ReadString('\n'); err != nil || strings.TrimSpace(reply) != "ECHO:alice-ping" {
+		t.Fatalf("alice echo failed: %q err=%v", reply, err)
+	}
+	_ = bobConn.SetDeadline(time.Now().Add(4 * time.Second))
+	_, _ = fmt.Fprintln(bobConn, "bob-ping")
+	if reply, err := bobReader.ReadString('\n'); err != nil || strings.TrimSpace(reply) != "ECHO:bob-ping" {
+		t.Fatalf("bob echo failed: %q err=%v", reply, err)
 	}
 
-	// 7. Admin stops the TCP service -> live open STCP socket is immediately severed!
-	apiCall("admin", "stop", contract.Input{ID: tcpSvc.ID}, 200, nil)
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-	_, _ = fmt.Fprintln(conn, "after-stop")
+	// Revoking Bob MUST immediately sever Bob's live STCP socket with non-timeout EOF/reset,
+	// while Alice's live STCP socket stays healthy!
+	apiCall("admin", "revoke", contract.Input{Name: "bob@co.test"}, 200, nil)
+	_ = bobConn.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = fmt.Fprintln(bobConn, "bob-after-revoke")
 	buf := make([]byte, 64)
-	if n, err := conn.Read(buf); err == nil {
-		t.Fatalf("expected live TCP connection to be severed after admin stop, got %q", string(buf[:n]))
+	n, rerr := bobConn.Read(buf)
+	if rerr == nil {
+		t.Fatalf("expected bob TCP socket severed after revoke, got %q", string(buf[:n]))
+	}
+	var netErr net.Error
+	if errors.As(rerr, &netErr) && netErr.Timeout() {
+		t.Fatalf("expected immediate EOF/reset on bob socket, got timeout: %v", rerr)
+	}
+
+	// Alice's socket is completely unaffected!
+	_ = aliceConn.SetDeadline(time.Now().Add(3 * time.Second))
+	_, _ = fmt.Fprintln(aliceConn, "alice-still-alive")
+	if reply, err := aliceReader.ReadString('\n'); err != nil || strings.TrimSpace(reply) != "ECHO:alice-still-alive" {
+		t.Fatalf("alice socket broken by bob revoke: %q err=%v", reply, err)
+	}
+
+	// Admin stops the TCP service -> Alice's live open STCP socket is immediately severed (non-timeout)!
+	apiCall("admin", "stop", contract.Input{ID: tcpSvc.ID}, 200, nil)
+	_ = aliceConn.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = fmt.Fprintln(aliceConn, "alice-after-stop")
+	n, rerr = aliceConn.Read(buf)
+	if rerr == nil {
+		t.Fatalf("expected alice TCP socket severed after admin stop, got %q", string(buf[:n]))
+	}
+	if errors.As(rerr, &netErr) && netErr.Timeout() {
+		t.Fatalf("expected immediate EOF/reset on alice socket, got timeout: %v", rerr)
 	}
 }

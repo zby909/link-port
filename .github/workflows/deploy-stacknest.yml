@@ -14,7 +14,31 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa36888adb4 # v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run go vet and race-checked test suite
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Verify CGO_ENABLED=0 Windows GUI & Linux cross-compilation
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/portal ./cmd/portal
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o /tmp/LinkPort-windows-amd64.exe ./cmd/desk
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/LinkPort-linux-amd64 ./cmd/desk
+
   build-and-deploy:
+    needs: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:

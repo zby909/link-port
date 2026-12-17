@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -25,22 +26,100 @@ func readStateFile(path string) ([]byte, error) {
 	return os.ReadFile(path)
 }
 
-func atomicWriteFile(path string, data []byte) error {
-	tmp := path + ".new"
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
+// prepareAtomicFile writes data to a unique temp file in the target directory
+// and fsyncs it to storage without yet replacing path.
+func prepareAtomicFile(path string, data []byte) (string, error) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp(dir, ".state-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmp := f.Name()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+	}
+	if err := f.Chmod(0600); err != nil {
+		cleanup()
+		return "", err
+	}
+	if _, err := f.Write(data); err != nil {
+		cleanup()
+		return "", err
+	}
+	if err := f.Sync(); err != nil {
+		cleanup()
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	return tmp, nil
+}
+
+// commitAtomicFile atomically replaces path with a previously prepared temp file.
+func commitAtomicFile(tmp, path string) error {
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	if runtime.GOOS != "windows" {
+		if df, err := os.Open(filepath.Dir(path)); err == nil {
+			_ = df.Sync()
+			_ = df.Close()
+		}
+	}
+	return nil
+}
+
+func abortAtomicFile(tmp string) {
+	if tmp != "" {
+		_ = os.Remove(tmp)
+	}
+}
+
+func atomicWriteFile(path string, data []byte) error {
+	tmp, err := prepareAtomicFile(path, data)
+	if err != nil {
+		return err
+	}
+	return commitAtomicFile(tmp, path)
+}
+
+// normalizeLegacyService applies unified 2.x/3.0 -> 3.1 defaults for services
+// whose Protocol or ControlRevision fields were omitted in older persisted data.
+func normalizeLegacyService(v contract.Service) (contract.Service, bool) {
+	updated := false
+	if v.Protocol == "" {
+		v.Protocol = contract.ProtocolHTTP
+		v.RewriteLocal = true
+		updated = true
+	}
+	if v.ControlRevision == 0 {
+		v.ControlRevision = 1
+		updated = true
+	}
+	return v, updated
 }
 
 // initialRoster builds a pristine instance state from an encrypted backup.
 // Every member starts inactive with a fresh single-use invitation verifier.
+// Device tokens and runtime sessions are intentionally never restored.
 func initialRoster(in contract.Roster, now int64) (state, error) {
 	invalid := errors.New("成员、服务或授权数据不匹配")
 	if len(in.Members) < 1 || len(in.Members) > 300 || len(in.Invitations) != len(in.Members) || len(in.History) > 80 {
 		return state{}, invalid
 	}
-	d := state{Accounts: map[string]account{}, Services: map[string]contract.Service{}, Log: slices.Clone(in.History)}
+	d := state{
+		Accounts: map[string]account{},
+		Services: map[string]contract.Service{},
+		Devices:  map[string]deviceRecord{},
+		Log:      slices.Clone(in.History),
+	}
 	usedHashes := map[string]bool{}
 	usedHandles := map[string]bool{}
 	aliases := map[string]map[string]bool{}
@@ -87,21 +166,24 @@ func initialRoster(in contract.Roster, now int64) (state, error) {
 		a, found := d.Accounts[v.Owner]
 		_, duplicate := d.Services[v.ID]
 		byName := aliases[v.Owner]
-		proto := v.EffectiveProtocol()
-		v.Protocol = proto
+		if !contract.ValidProtocol(v.Protocol) {
+			return state{}, invalid
+		}
+		v, _ = normalizeLegacyService(v)
 		portOK := a.Profile.AllowAllPorts || slices.Contains(a.Profile.Ports, v.Port)
 		if !found || duplicate || !v.Valid() || len(byName) >= 24 || byName[v.Alias] || !portOK {
 			return state{}, invalid
 		}
 		byName[v.Alias] = true
 		d.Services[v.ID] = contract.Service{
-			Owner:        v.Owner,
-			ID:           v.ID,
-			Alias:        v.Alias,
-			Protocol:     proto,
-			Port:         v.Port,
-			RewriteLocal: v.RewriteLocal,
-			Shared:       v.Shared,
+			Owner:           v.Owner,
+			ID:              v.ID,
+			Alias:           v.Alias,
+			Protocol:        v.Protocol,
+			Port:            v.Port,
+			RewriteLocal:    v.RewriteLocal,
+			Shared:          v.Shared,
+			ControlRevision: 1,
 		}
 	}
 	for _, line := range d.Log {
@@ -115,30 +197,28 @@ func initialRoster(in contract.Roster, now int64) (state, error) {
 func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
 	c, err := r.Cookie(cookieName)
 	if err != nil {
-		fail(w, 401, "请先登录")
+		failCode(w, 401, contract.CodeSessionExpired, "请先登录")
 		return
 	}
 	sid := digest(c.Value)
-	permitted := func() bool {
+	checkPermitted := func() (int, string, string) {
 		sess, ok := s.sessions[sid]
 		if !ok || sess.Until <= time.Now().Unix() {
-			fail(w, 401, "登录已过期")
-			return false
+			return 401, contract.CodeSessionExpired, "登录已过期"
 		}
 		if sess.User != "admin" {
-			fail(w, 403, "仅管理员可操作")
-			return false
+			return 403, "", "仅管理员可操作"
 		}
-		if len(s.db.Accounts) != 0 || len(s.db.Services) != 0 || len(s.leases) != 0 || len(s.db.Log) != 1 || !strings.HasSuffix(s.db.Log[0], "  服务初始化") {
-			fail(w, 409, "仅限全新空实例，禁止覆盖现有数据")
-			return false
+		if len(s.db.Accounts) != 0 || len(s.db.Services) != 0 || len(s.db.Devices) != 0 || len(s.leases) != 0 || len(s.db.Log) != 1 || !strings.HasSuffix(s.db.Log[0], "  服务初始化") {
+			return 409, "", "仅限全新空实例，禁止覆盖现有数据"
 		}
-		return true
+		return 0, "", ""
 	}
 	s.mu.Lock()
-	ok := permitted()
+	status, code, msg := checkPermitted()
 	s.mu.Unlock()
-	if !ok {
+	if status != 0 {
+		failCode(w, status, code, msg)
 		return
 	}
 	var in contract.Roster
@@ -153,12 +233,48 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err.Error())
 		return
 	}
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !permitted() {
+	status, code, msg = checkPermitted()
+	if status != 0 {
+		s.mu.Unlock()
+		failCode(w, status, code, msg)
 		return
 	}
-	if s.persist(w, d, "管理员恢复成员与服务，等待重新激活") {
-		send(w, map[string]int{"members": len(d.Accounts), "services": len(d.Services)})
+	baseVer := s.stateVer
+	candidate := withLogEvent(d, "管理员恢复成员与服务，等待重新激活")
+	membersCount := len(candidate.Accounts)
+	servicesCount := len(candidate.Services)
+	s.mu.Unlock()
+
+	tmpPath, err := s.prepareStateDiskLocked(candidate)
+	if err != nil {
+		fail(w, 500, "无法写入数据目录")
+		return
 	}
+
+	s.mu.Lock()
+	status, code, msg = checkPermitted()
+	if status != 0 {
+		s.mu.Unlock()
+		abortAtomicFile(tmpPath)
+		failCode(w, status, code, msg)
+		return
+	}
+	if s.stateVer != baseVer {
+		s.mu.Unlock()
+		abortAtomicFile(tmpPath)
+		failCode(w, 409, contract.CodeTxConflict, "实例状态已变更，请重试")
+		return
+	}
+	if err := commitAtomicFile(tmpPath, s.path); err != nil {
+		s.mu.Unlock()
+		fail(w, 500, "无法写入数据目录")
+		return
+	}
+	s.publishStateLocked(candidate)
+	s.mu.Unlock()
+	send(w, map[string]int{"members": membersCount, "services": servicesCount})
 }

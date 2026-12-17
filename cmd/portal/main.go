@@ -46,8 +46,15 @@ func main() {
 	if err := gate.StartTunnel(); err != nil {
 		log.Fatal(err)
 	}
-	defer gate.Close()
-	go gate.Expire()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	expireDone := make(chan struct{})
+	go func() {
+		defer close(expireDone)
+		gate.Expire(ctx)
+	}()
 
 	// Do not set WriteTimeout or ReadTimeout here: long-lived FRP wss tunnels,
 	// WebSocket connections, and SSE streams must stay open indefinitely.
@@ -59,18 +66,24 @@ func main() {
 		MaxHeaderBytes:    32768,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
+		gate.SetShuttingDown()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 		_ = gate.Close()
+		<-expireDone
 	}()
 
-	log.Printf("LinkPort 3.0 listening on :%s", port)
+	log.Printf("LinkPort 3.1 listening on :%s", port)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		stop()
+		<-shutdownDone
 		log.Fatal(err)
 	}
+	stop()
+	<-shutdownDone
 }

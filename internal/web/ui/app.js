@@ -1,32 +1,37 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
-const desktop =
-  location.hostname === "127.0.0.1" &&
-  Boolean(location.hash || sessionStorage.getItem("lp"));
-if (desktop && location.hash) {
-  sessionStorage.setItem("lp", location.hash.slice(1));
+
+const rawHash = location.hash || "";
+const isLoopback = location.hostname === "127.0.0.1";
+const hasTicket = isLoopback && rawHash.startsWith("#ticket=");
+const initialTicket = hasTicket ? rawHash.slice("#ticket=".length) : "";
+const desktop = isLoopback && (hasTicket || Boolean(sessionStorage.getItem("lp_desk")));
+if (hasTicket) {
   history.replaceState(null, "", "/");
 }
-const secret = desktop ? sessionStorage.getItem("lp") : "";
+
+let deskSecret = desktop ? sessionStorage.getItem("lp_desk") || "" : "";
 const query = new URLSearchParams(location.search);
 const ssoHost = !desktop ? (query.get("auth_host") || "").trim() : "";
 const ssoNext = !desktop ? (query.get("auth_next") || "/").trim() : "/";
 
 let status = null,
-  localState = { pubs: {}, visitors: {}, portal: "" },
+  localState = { pubs: {}, visitors: {}, portal: "", logs: [] },
   mode = "mine",
   activate = false,
   notice = null,
   refreshing = false,
+  reloadQueued = false,
   editingService = null,
-  connectingService = null;
+  connectingService = null,
+  pendingReauthAction = null;
 
 const dialog = $("dialog");
 
 if (desktop) {
-  document.querySelector(".mode").textContent = "桌面端 · FRP 客户端";
+  document.querySelector(".mode").textContent = "桌面端 · 后台托盘客户端";
   $("exit").hidden = false;
-  $("buildVersion").textContent = "LinkPort 3.0 桌面端";
+  $("buildVersion").textContent = "LinkPort 3.1 桌面端";
   $("authenticate").textContent = "登录桌面端 ↗";
   $("username").placeholder = "受邀成员邮箱";
   $("loginhelp").textContent =
@@ -46,39 +51,74 @@ function message(text) {
   notice = setTimeout(() => (bar.hidden = true), 5200);
 }
 
-async function api(path, body = {}) {
+async function rawFetch(path, body = {}, extraHeaders = {}) {
   const response = await fetch("/api/" + path, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       "X-LinkPort": "1",
-      ...(desktop ? { "X-Desk": secret } : {}),
+      ...extraHeaders,
     },
     body: JSON.stringify(body),
   });
   const data = await response
     .json()
-    .catch(() => ({ error: desktop ? "请重新打开桌面程序" : "请求失败" }));
+    .catch(() => ({ error: desktop ? "本地服务未响应，请点击任务栏托盘重新打开" : "请求失败" }));
+  return { response, data };
+}
+
+async function api(path, body = {}) {
+  const { response, data } = await rawFetch(
+    path,
+    body,
+    desktop ? { "X-Desk": deskSecret } : {},
+  );
   if (!response.ok) {
-    if (response.status === 401 && path !== "login") signedOut();
+    if (response.status === 401 && path !== "login" && path !== "device/elevate" && path !== "local") {
+      signedOut();
+    }
     throw Object.assign(new Error(data.error || "请求失败"), {
       code: response.status,
+      apiCode: data.code || "",
     });
   }
   return data;
+}
+
+// Wrap a privileged action so REAUTH_REQUIRED seamlessly prompts for 15-min password
+// elevation without disrupting running tunnels, then automatically retries the action.
+async function withReauth(fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err.apiCode === "REAUTH_REQUIRED") {
+      pendingReauthAction = fn;
+      $("reauthPassword").value = "";
+      modal("reauthForm", "请验证身份");
+      return null;
+    }
+    throw err;
+  }
 }
 
 function signedOut() {
   dialog.close();
   $("issuedCode").textContent = "";
   status = null;
-  localState = { pubs: {}, visitors: {}, portal: "" };
   $("who").textContent = "";
   $("logout").hidden = true;
   $("panel").hidden = true;
   $("welcome").hidden = false;
   $("list").replaceChildren();
   $("auth").reset();
+  if (desktop) {
+    if (localState.portal) {
+      $("portalBanner").hidden = false;
+      $("portalBanner").textContent = "目标控制台：" + localState.portal;
+    }
+    $("rememberWrap").hidden = !localState.dpapiSupported;
+    $("rememberDevice").checked = Boolean(localState.dpapiSupported);
+  }
 }
 
 function tabAuth(isNew) {
@@ -116,8 +156,11 @@ function form(id, submit) {
 
 form("auth", async (input) => {
   if (!activate) delete input.code;
-  if (desktop && input.name.trim().toLowerCase() === "admin")
-    throw new Error("请在公网管理控制台使用管理员账号");
+  if (desktop) {
+    if (input.name.trim().toLowerCase() === "admin")
+      throw new Error("请在公网管理控制台使用管理员账号");
+    input.rememberDevice = $("rememberDevice").checked;
+  }
   await api("login", input);
   if (ssoHost) {
     location.replace(
@@ -132,8 +175,23 @@ form("auth", async (input) => {
   await reload();
 });
 
+form("reauthForm", async (obj) => {
+  await api("device/elevate", { password: obj.password });
+  dialog.close();
+  message("身份验证成功（15 分钟内免重输）");
+  const action = pendingReauthAction;
+  pendingReauthAction = null;
+  if (action) {
+    await action();
+    await reload();
+  }
+});
+
 $("logout").onclick = async () => {
   try {
+    if (desktop && localState.deviceBound) {
+      if (!confirm("退出登录将停止全部隧道并解绑本机后台挂机设备，确认继续？")) return;
+    }
     await api("logout");
     signedOut();
     tabAuth(false);
@@ -144,10 +202,49 @@ $("logout").onclick = async () => {
 
 $("exit").onclick = async () => {
   try {
+    if (!confirm("彻底退出 LinkPort 后台程序？所有正在运行的隧道都会停止。\n（如果只是想隐藏到任务栏托盘后台挂机，直接关闭浏览器标签页即可。）")) {
+      return;
+    }
     await api("exit");
-    document.body.textContent = "LinkPort 桌面端已关闭，所有隧道已停止。可以关闭此窗口。";
+    document.body.textContent = "LinkPort 桌面端已彻底退出，所有隧道已安全释放。可以关闭此窗口。";
     clearInterval(timer);
   } catch (e) {
+    message(e.message);
+  }
+};
+
+$("btnReconnect").onclick = async () => {
+  try {
+    await api("reconnect");
+    message("已触发全部隧道重连");
+    await reload();
+  } catch (e) {
+    message(e.message);
+  }
+};
+
+$("btnPause").onclick = async () => {
+  try {
+    if (localState.paused) {
+      await api("reconnect");
+      message("已恢复后台自动挂机");
+    } else {
+      await api("pause");
+      message("已暂停全部隧道");
+    }
+    await reload();
+  } catch (e) {
+    message(e.message);
+  }
+};
+
+$("launchOnStartup").onchange = async () => {
+  const checked = $("launchOnStartup").checked;
+  try {
+    localState = await api("prefs", { launchOnStartup: checked });
+    message(checked ? "已开启 Windows 开机自动启动（静默进托盘）" : "已关闭开机自动启动");
+  } catch (e) {
+    $("launchOnStartup").checked = !checked;
     message(e.message);
   }
 };
@@ -165,8 +262,8 @@ function button(parent, name, action, cls = "minor") {
   b.onclick = async () => {
     b.disabled = true;
     try {
-      await action();
-      await reload();
+      const ran = await withReauth(action);
+      if (ran !== null) await reload();
     } catch (e) {
       message(e.message);
     } finally {
@@ -206,6 +303,11 @@ function extLink(parent, label, url) {
   a.target = "_blank";
   a.rel = "noopener noreferrer";
   parent.append(a);
+}
+
+function formatTime(unixSec) {
+  if (!unixSec) return "-";
+  return new Date(unixSec * 1000).toLocaleString("zh-CN", { hour12: false });
 }
 
 function renderTabs(defs) {
@@ -262,9 +364,56 @@ function populatePortControl(selectWrap, inputWrap, selectEl, inputEl, currentPo
   }
 }
 
+function renderDeskBar() {
+  if (!desktop) {
+    $("deskBar").hidden = true;
+    return;
+  }
+  $("deskBar").hidden = false;
+  const s = localState.summary || {};
+  const infoParts = [];
+  if (localState.trayMode) infoParts.push("任务栏托盘常驻中（关掉此网页不会中断隧道）");
+  if (localState.deviceBound) infoParts.push("已绑定本机设备（支持断网/重启自动恢复）");
+  if (s.headline) infoParts.push(s.headline);
+  if (localState.lastError) infoParts.push("最近异常：" + localState.lastError);
+  $("deskBarInfo").textContent = infoParts.join(" · ");
+  $("btnPause").textContent = localState.paused ? "恢复自动挂机" : "暂停全部";
+  $("autostartWrap").hidden = !localState.autostartSupported;
+  $("launchOnStartup").checked = Boolean(localState.launchOnStartup);
+}
+
+function renderOfflineDesktopPanel(errMsg) {
+  $("welcome").hidden = true;
+  $("panel").hidden = false;
+  $("logout").hidden = !localState.authenticated && !localState.deviceBound;
+  $("who").textContent = localState.user || "本机桌面端";
+  $("kicker").textContent = "DESKTOP · OFFLINE";
+  $("live").textContent = "公网网关暂不可达";
+  $("title").textContent = "本机运行状态";
+  $("summary").textContent = "正在自动重连 " + (localState.portal || "") + (errMsg ? " · " + errMsg : "");
+  $("add").hidden = true;
+  $("downloads").hidden = true;
+  renderDeskBar();
+  renderTabs([{ id: "logs", label: "本机隧道与日志" }]);
+  const list = $("list");
+  list.replaceChildren();
+  const pubs = Object.entries(localState.pubs || {});
+  for (const [id, p] of pubs) {
+    row(list, p.localAddr || id, `阶段：${p.phase}${p.error ? " · " + p.error : ""}`, [
+      { text: p.online ? "在线" : p.phase || "重连中", cls: p.online ? "" : "warn" },
+    ]);
+  }
+  for (const line of localState.logs || []) {
+    list.append(element("div", line, "row mono"));
+  }
+  if (!pubs.length && !(localState.logs || []).length) {
+    list.append(element("p", "暂无本地隧道记录，可点击上方「立即重连」重试。", "empty"));
+  }
+}
+
 function show(data, local) {
   status = data;
-  localState = local || { pubs: {}, visitors: {}, portal: "" };
+  localState = local || { pubs: {}, visitors: {}, portal: "", logs: [] };
   const admin = data.me.name === "admin";
   if (!admin && ssoHost) {
     location.replace(
@@ -278,6 +427,7 @@ function show(data, local) {
 
   const members = data.members || [];
   const services = data.services || [];
+  const devices = data.devices || [];
   const mine = services.filter((s) => s.owner === data.me.name);
   const sharedOthers = services.filter((s) => s.owner !== data.me.name && s.shared);
   const tcpServices = services.filter((s) => s.protocol === "tcp");
@@ -288,40 +438,51 @@ function show(data, local) {
   $("logout").hidden = false;
   $("welcome").hidden = true;
   $("panel").hidden = false;
+  $("add").hidden = false;
   $("kicker").textContent = admin
     ? "ADMINISTRATION"
     : desktop
-      ? "DESKTOP · FRP"
+      ? "DESKTOP · FRP TRAY"
       : "WORKSPACE";
-  $("live").textContent = desktop ? "已连接控制台" : "控制台在线";
+  $("live").textContent = desktop
+    ? data.sessionKind === "device"
+      ? "设备自动在线"
+      : "已连接控制台"
+    : "控制台在线";
   $("title").textContent = admin ? "FRP 网关管理" : "隧道服务";
   const onlineCount = services.filter((s) => s.online).length;
   $("summary").textContent = admin
-    ? `${members.length} 个成员 · ${services.length} 项服务（${onlineCount} 项在线） · 域名规则 ${data.domain.prefix}<用户名>-<名称>${data.domain.suffix}.${data.domain.base}`
+    ? `${members.length} 个成员 · ${services.length} 项服务（${onlineCount} 项在线） · ${devices.length} 台设备 · 域名规则 ${data.domain.prefix}<用户名>-<名称>${data.domain.suffix}.${data.domain.base}`
     : `用户名标识 @${data.me.handle || "-"} · 允许端口：${data.me.allowAllPorts ? "本机 127.0.0.1 任意端口" : (data.me.ports || []).join("、")}`;
   $("add").textContent = admin ? "＋ 邀请成员" : "＋ 添加服务";
   $("downloads").hidden = desktop;
   $("advice").textContent = admin
-    ? "邀请有效期 24 小时。管理员可随时停止在线隧道或撤销成员（立即切断活跃 Web 与 TCP 连接）。"
+    ? "邀请有效期 24 小时。管理员强制下线后，桌面端不会自动重连该服务；撤销成员或设备会立即切断活跃 WebSocket/SSE 与 TCP 连接。"
     : desktop
-      ? "桌面端通过 443 WSS 连接公网网关，只转发本机 127.0.0.1 端口。关闭浏览器标签页不会中断已开启的隧道，需停止时请点击「停止」或「关闭程序」。"
-      : "在公司电脑运行 LinkPort 3.0 桌面端启动 Web / TCP 隧道。Web 独立域名可直接在手机浏览器打开（强制统一账号登录）；远程 TCP 请在外网电脑运行桌面端接入。";
+      ? "提示：关闭本网页不会关闭隧道，LinkPort 会持续在任务栏托盘安静挂机；下次双击程序或点击右下角托盘图标即可重新打开本页。"
+      : "在公司电脑运行 LinkPort 3.1 桌面端启动 Web / TCP 隧道（支持任务栏托盘常驻与自动重连）。Web 独立域名可直接在手机浏览器打开（强制统一账号登录）。";
+
+  renderDeskBar();
 
   if (admin) {
     renderTabs([
       { id: "members", label: `成员与邀请 (${members.length})` },
       { id: "services", label: `全部服务 (${services.length})` },
+      { id: "devices", label: `已绑定设备 (${devices.length})` },
       { id: "log", label: "操作记录" },
     ]);
   } else {
-    renderTabs([
+    const tabDefs = [
       { id: "mine", label: `我的服务 (${mine.length})` },
       {
         id: "tcp",
         label: `远程 TCP 接入 (${tcpServices.filter((s) => s.online).length}/${tcpServices.length})`,
       },
       { id: "shared", label: `团队共享 (${sharedOthers.length})` },
-    ]);
+      { id: "devices", label: `已绑定设备 (${devices.length})` },
+    ];
+    if (desktop) tabDefs.push({ id: "desklog", label: "运行日志" });
+    renderTabs(tabDefs);
   }
 
   const list = $("list");
@@ -344,7 +505,7 @@ function show(data, local) {
         buttons,
         "撤销",
         async () => {
-          if (confirm("撤销 " + m.name + " 的所有访问权限、服务和在线连接？"))
+          if (confirm("撤销 " + m.name + " 的所有访问权限、绑定设备、服务和活跃连接？"))
             await api("revoke", { name: m.name });
         },
         "danger",
@@ -352,6 +513,34 @@ function show(data, local) {
     }
     if (!members.length)
       list.append(element("p", "还没有成员。点击右上角「邀请成员」创建首位受邀用户。", "empty"));
+    return;
+  }
+
+  if (mode === "devices") {
+    for (const dev of devices) {
+      const badges = [];
+      if (dev.current) badges.push({ text: "当前设备", cls: "" });
+      const subtitle = `${admin ? dev.owner + " · " : ""}绑定于 ${formatTime(dev.created)} · 最近活跃 ${formatTime(dev.lastUsed)}`;
+      const { buttons } = row(list, dev.name || dev.id, subtitle, badges);
+      button(
+        buttons,
+        "解绑并断线",
+        async () => {
+          if (confirm("解绑设备「" + (dev.name || dev.id) + "」并立即切断其全部隧道？"))
+            await api("device/revoke", { deviceId: dev.id });
+        },
+        "danger",
+      );
+    }
+    if (!devices.length)
+      list.append(element("p", "暂无已绑定的后台挂机设备。在 Windows 桌面端登录时勾选「记住本机设备」即可绑定。", "empty"));
+    return;
+  }
+
+  if (desktop && mode === "desklog") {
+    for (const item of localState.logs || []) list.append(element("div", item, "row mono"));
+    if (!(localState.logs || []).length)
+      list.append(element("p", "暂无本地运行日志。", "empty"));
     return;
   }
 
@@ -375,7 +564,8 @@ function show(data, local) {
           cls: vis.online ? "mapped" : "warn",
         });
       }
-      const subtitle = `所属 @${s.ownerHandle || s.owner} · 远端目标 127.0.0.1:${s.port}${s.shared ? " · 团队共享" : " · 仅本人"}`;
+      if (vis?.autoStart) badges.push({ text: "自动恢复", cls: "idle" });
+      const subtitle = `所属 @${s.ownerHandle || s.owner} · 远端目标 127.0.0.1:${s.port}${s.shared ? " · 团队共享" : " · 仅本人"}${vis?.error ? " · " + vis.error : ""}`;
       const { info, buttons } = row(list, s.alias, subtitle, badges);
       if (vis?.bindAddr && vis.running) {
         const line = element("div", "本机连接地址：" + vis.bindAddr, "entryLink");
@@ -391,6 +581,8 @@ function show(data, local) {
             $("connectSummary").textContent =
               `将远端 @${s.ownerHandle || s.owner} / ${s.alias}（127.0.0.1:${s.port}）安全映射到本机 127.0.0.1。`;
             $("connectBindPort").value = "";
+            $("connectAutoStart").checked = false;
+            $("connectAutoWrap").hidden = true;
             modal("connectTcp", "接入远程 TCP 服务");
           },
           "primary",
@@ -413,25 +605,30 @@ function show(data, local) {
     const isOwner = s.owner === data.me.name;
     const isHTTP = s.protocol !== "tcp";
     const pub = localState.pubs?.[s.id];
-    const badges = [
-      { text: isHTTP ? "WEB" : "TCP", cls: isHTTP ? "proto-web" : "proto-tcp" },
-      {
-        text: s.online
-          ? "在线"
-          : s.active
-            ? "连接中"
-            : pub?.error
-              ? "异常"
-              : "未发布",
-        cls: s.online ? "" : pub?.error ? "warn" : "idle",
-      },
-    ];
+    const badges = [{ text: isHTTP ? "WEB" : "TCP", cls: isHTTP ? "proto-web" : "proto-tcp" }];
+
+    if (s.online) {
+      badges.push({ text: "在线", cls: "" });
+    } else if (s.stopReason === "admin") {
+      badges.push({ text: "管理员已暂停", cls: "warn" });
+    } else if (s.stopReason === "user") {
+      badges.push({ text: "已停止", cls: "idle" });
+    } else if (s.active || pub?.running) {
+      badges.push({ text: pub?.phase || "连接中", cls: "warn" });
+    } else if (pub?.needsApproval) {
+      badges.push({ text: "配置变更待确认", cls: "warn" });
+    } else if (pub?.error) {
+      badges.push({ text: pub.phase || "异常", cls: "warn" });
+    } else {
+      badges.push({ text: "未发布", cls: "idle" });
+    }
     if (s.shared) badges.push({ text: "团队共享", cls: "idle" });
+    if (desktop && isOwner && pub?.autoStart) badges.push({ text: "后台自启", cls: "mapped" });
 
     const parts = [`127.0.0.1:${s.port}`];
     if (isHTTP && s.rewriteLocal) parts.push("重写 Host/Origin");
     if (admin || !isOwner) parts.push("成员 @" + (s.ownerHandle || s.owner));
-    if (pub?.error) parts.push("错误：" + pub.error);
+    if (pub?.error) parts.push(pub.error);
 
     const { info, buttons } = row(list, s.alias, parts.join(" · "), badges);
 
@@ -451,16 +648,36 @@ function show(data, local) {
     }
 
     if (s.active || pub?.running) {
+      if (desktop && isOwner && localState.deviceBound) {
+        button(buttons, pub?.autoStart ? "取消后台自启" : "加入后台自启", () =>
+          api("autostart", { id: s.id, autoStart: !pub?.autoStart }),
+        );
+      }
       if (admin || isOwner) {
         button(buttons, admin ? "强制下线" : "停止", () => api("stop", { id: s.id }));
       }
     } else if (desktop && isOwner) {
+      const startLabel = s.stopReason ? "恢复并启动" : "启动发布";
       button(
         buttons,
-        "启动发布",
+        startLabel,
         async () => {
-          await api("start", { id: s.id, port: s.port });
-          message(isHTTP ? "Web 隧道已上线：" + s.url : "TCP 隧道已上线");
+          let rev = s.controlRevision || 0;
+          if (s.stopReason) {
+            const resumed = await api("resume", { id: s.id, controlRevision: rev });
+            rev = resumed.controlRevision || 0;
+          }
+          const res = await api("start", {
+            id: s.id,
+            port: s.port,
+            controlRevision: rev,
+            autoStart: Boolean(localState.deviceBound),
+          });
+          if (res.online) {
+            message(isHTTP ? "Web 隧道已上线：" + s.url : "TCP 隧道已上线");
+          } else {
+            message("已发起连接（" + (res.phase || "正在连接") + "）");
+          }
         },
         "primary",
       );
@@ -480,6 +697,10 @@ function show(data, local) {
         $("editShared").checked = Boolean(s.shared);
         modal("editService", "修改服务配置");
       });
+    } else if (admin && s.stopReason) {
+      button(buttons, "解除暂停", () =>
+        api("resume", { id: s.id, controlRevision: s.controlRevision || 0 }),
+      );
     }
 
     if (admin || isOwner) {
@@ -506,26 +727,43 @@ function show(data, local) {
 }
 
 async function reload() {
-  if (refreshing) return;
+  if (refreshing) {
+    reloadQueued = true;
+    return;
+  }
   refreshing = true;
   try {
+    if (desktop) {
+      try {
+        localState = await api("local");
+      } catch {
+        // ignore if local desk token invalid
+      }
+    }
     const data = await api("state");
-    const local = desktop ? await api("local") : { pubs: {}, visitors: {} };
-    show(data, local);
+    show(data, localState);
   } catch (e) {
-    if (e.code !== 401) {
+    if (e.code === 401) {
+      signedOut();
+    } else if (desktop && (localState.authenticated || localState.deviceBound)) {
+      renderOfflineDesktopPanel(e.message);
+    } else {
       $("live").textContent = "控制台未连接";
       if (!status) signedOut();
       message(e.message);
     }
   } finally {
     refreshing = false;
+    if (reloadQueued) {
+      reloadQueued = false;
+      void reload();
+    }
   }
 }
 
 function modal(id, title) {
   $("toast").hidden = true;
-  for (const n of ["issued", "invite", "service", "editService", "connectTcp"])
+  for (const n of ["issued", "invite", "service", "editService", "connectTcp", "reauthForm"])
     $(n).hidden = n !== id;
   $("caption").textContent = title;
   if (!dialog.open) dialog.showModal();
@@ -562,8 +800,16 @@ $("inviteAllPorts").onchange = () => {
 
 $("svcAlias").oninput = updateDomainPreview;
 $("svcProtocol").onchange = updateDomainPreview;
+$("connectBindPort").oninput = () => {
+  const hasFixed = Boolean(($("connectBindPort").value || "").trim());
+  $("connectAutoWrap").hidden = !hasFixed || !localState.deviceBound;
+  if (!hasFixed) $("connectAutoStart").checked = false;
+};
 
-$("close").onclick = () => dialog.close();
+$("close").onclick = () => {
+  pendingReauthAction = null;
+  dialog.close();
+};
 dialog.onclose = () => {
   $("issuedCode").textContent = "";
   $("issuedMeta").textContent = "";
@@ -571,6 +817,7 @@ dialog.onclose = () => {
   $("service").reset();
   $("editService").reset();
   $("connectTcp").reset();
+  $("reauthForm").reset();
 };
 
 form("invite", async (obj) => {
@@ -606,13 +853,15 @@ form("service", async (obj) => {
     : Number($("svcPortSelect").value);
   if (!Number.isInteger(port) || port < 1 || port > 65535)
     throw new Error("请填写 1 至 65535 的本机端口");
-  const created = await api("create", {
+  const payload = {
     alias: obj.alias,
     protocol: $("svcProtocol").value,
     port,
     rewriteLocal: $("svcRewrite").checked,
     shared: $("svcShared").checked,
-  });
+  };
+  const created = await withReauth(() => api("create", payload));
+  if (!created) return;
   dialog.close();
   message(
     created.url
@@ -628,12 +877,15 @@ form("editService", async () => {
   const port = status.me.allowAllPorts
     ? Number($("editPortInput").value)
     : Number($("editPortSelect").value);
-  await api("update", {
+  const payload = {
     id: editingService.id,
     port,
+    controlRevision: editingService.controlRevision || 0,
     rewriteLocal: $("editRewrite").checked,
     shared: $("editShared").checked,
-  });
+  };
+  const ok = await withReauth(() => api("update", payload));
+  if (!ok) return;
   dialog.close();
   message("配置已更新");
   await reload();
@@ -645,16 +897,34 @@ form("connectTcp", async () => {
   const bindPort = raw === "" ? 0 : Number(raw);
   if (!Number.isInteger(bindPort) || bindPort < 0 || bindPort > 65535)
     throw new Error("本机映射端口应为 1 至 65535 或留空");
-  const res = await api("connect", { id: connectingService.id, bindPort });
+  const res = await api("connect", {
+    id: connectingService.id,
+    bindPort,
+    autoStart: bindPort > 0 && $("connectAutoStart").checked,
+  });
   dialog.close();
   message("本地 TCP 映射已就绪：" + res.bindAddr);
   await reload();
 });
 
+async function bootstrap() {
+  if (desktop && initialTicket) {
+    const { response, data } = await rawFetch("exchange", { ticket: initialTicket });
+    if (!response.ok || !data.token) {
+      document.body.textContent =
+        (data.error || "本机控制台票据无效或已过期") + "。请点击任务栏右下角 LinkPort 托盘图标重新打开控制台。";
+      return;
+    }
+    deskSecret = data.token;
+    sessionStorage.setItem("lp_desk", deskSecret);
+  }
+  await reload();
+}
+
 const timer = setInterval(
   () => {
-    if (status && !dialog.open) reload();
+    if ((status || (desktop && localState.deviceBound)) && !dialog.open) reload();
   },
   desktop ? 4000 : 10000,
 );
-reload();
+void bootstrap();

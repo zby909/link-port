@@ -1,6 +1,8 @@
 package tunnel
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -23,27 +25,35 @@ func TestRewriteHTMLCredentialsViteDocument(t *testing.T) {
     <link rel="stylesheet" crossorigin href="/assets/index-CFbO9NnB.css">
     <script type="module" src="/src/main.tsx"></script>
     <link rel="manifest" href="/manifest.webmanifest">
+    <script type="module" crossorigin src="http://lp-user-codeup-auto.zby909.top/wrong-scheme.js"></script>
+    <script type="module" crossorigin src="https://lp-user-codeup-auto.zby909.top:8443/wrong-port.js"></script>
     <script src="/legacy.js"></script>
     <link rel="icon" href="/favicon.ico">
   </head>
   <body><div id="root"></div></body>
 </html>`
 
-	out, changed := rewriteHTMLCredentials([]byte(input), "lp-user-codeup-auto.zby909.top")
+	out, changed := rewriteHTMLCredentials([]byte(input), "https", "lp-user-codeup-auto.zby909.top")
 	if !changed {
 		t.Fatal("expected HTML to be rewritten")
 	}
 	got := string(out)
 
-	// External preconnect must remain untouched (no use-credentials on third-party origin).
-	if !strings.Contains(got, `<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />`) {
-		t.Fatalf("external crossorigin tag was unexpectedly modified:\n%s", got)
+	// External & mismatched scheme/port tags must remain untouched.
+	for _, untouched := range []string{
+		`<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />`,
+		`<script type="module" crossorigin src="http://lp-user-codeup-auto.zby909.top/wrong-scheme.js">`,
+		`<script type="module" crossorigin src="https://lp-user-codeup-auto.zby909.top:8443/wrong-port.js">`,
+		`<script src="/legacy.js"></script>`,
+		`<link rel="icon" href="/favicon.ico">`,
+	} {
+		if !strings.Contains(got, untouched) {
+			t.Fatalf("tag should not have been modified (%q):\n%s", untouched, got)
+		}
 	}
-	// Inline script with < and && must remain byte-for-byte intact.
 	if !strings.Contains(got, `var x = 1 < 2 && 3 > 2;`) {
 		t.Fatalf("inline script was corrupted:\n%s", got)
 	}
-	// Vite same-origin module / modulepreload / stylesheet / dev module / manifest must use credentials.
 	for _, want := range []string{
 		`<script type="module" crossorigin="use-credentials" src="/assets/index-Br8NOrdq.js">`,
 		`<link rel="modulepreload" crossorigin="use-credentials" href="/assets/vendor-react-C_JW_Gx2.js">`,
@@ -55,12 +65,45 @@ func TestRewriteHTMLCredentialsViteDocument(t *testing.T) {
 			t.Fatalf("missing expected rewritten tag %q in:\n%s", want, got)
 		}
 	}
-	// Classic script and icon link stay untouched.
-	if !strings.Contains(got, `<script src="/legacy.js"></script>`) {
-		t.Fatalf("classic script was unexpectedly modified:\n%s", got)
+}
+
+func TestRewriteHTMLRespectsExternalBaseHref(t *testing.T) {
+	const input = `<!doctype html><html><head><base href="https://cdn.example.net/app/"><script type="module" crossorigin src="main.js"></script></head><body></body></html>`
+	out, changed := rewriteHTMLCredentials([]byte(input), "https", "lp-user-app.zby909.top")
+	if changed || string(out) != input {
+		t.Fatalf("relative ref resolved against external <base href> should not be rewritten: %s", string(out))
 	}
-	if !strings.Contains(got, `<link rel="icon" href="/favicon.ico">`) {
-		t.Fatalf("icon link was unexpectedly modified:\n%s", got)
+}
+
+func TestSanitizeSubdomainSetCookiesAndUpgrades(t *testing.T) {
+	h := http.Header{}
+	h.Add("Set-Cookie", "app_sid=ok123; Path=/; HttpOnly")
+	h.Add("Set-Cookie", "__Host-lp-app=evil; Path=/; Secure")
+	h.Add("Set-Cookie", "__Host-linkport=evil2; Path=/; Secure")
+	h.Add("Set-Cookie", "parent=bad; Domain=.zby909.top; Path=/")
+	h.Add("Set-Cookie", "other=bad; Domain=lp-other.zby909.top; Path=/")
+	h.Add("Set-Cookie", "same=good; Domain=lp-u-app.zby909.top; Path=/; SameSite=Lax")
+
+	sanitizeSubdomainSetCookies(h, "lp-u-app.zby909.top", []string{"__Host-linkport", "__Host-lp-app"})
+	got := h.Values("Set-Cookie")
+	if len(got) != 2 {
+		t.Fatalf("expected 2 safe cookies, got %v", got)
+	}
+	if !strings.HasPrefix(got[0], "app_sid=ok123") || !strings.HasPrefix(got[1], "same=good") || strings.Contains(strings.ToLower(got[1]), "domain=") {
+		t.Fatalf("unexpected sanitized cookies: %v", got)
+	}
+
+	reqWS := httptest.NewRequest("GET", "https://lp-u-app.zby909.top/ws", nil)
+	reqWS.Header.Set("Connection", "keep-alive, Upgrade")
+	reqWS.Header.Set("Upgrade", "WebSocket")
+	if !IsWebSocketUpgrade(reqWS) || HasUnsupportedUpgrade(reqWS) {
+		t.Fatal("expected valid WebSocket upgrade detection")
+	}
+	reqH2C := httptest.NewRequest("GET", "https://lp-u-app.zby909.top/", nil)
+	reqH2C.Header.Set("Connection", "Upgrade")
+	reqH2C.Header.Set("Upgrade", "h2c")
+	if IsWebSocketUpgrade(reqH2C) || !HasUnsupportedUpgrade(reqH2C) {
+		t.Fatal("expected h2c upgrade to be flagged as unsupported")
 	}
 }
 

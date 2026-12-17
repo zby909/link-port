@@ -74,8 +74,8 @@ func TestOneTimeImportAndLegacyMigration(t *testing.T) {
 		t.Fatalf("expected auto handle fixture, got %q", acct.Profile.Handle)
 	}
 	saved := s.db.Services[svc.ID]
-	view := s.serviceViewLocked(saved)
-	if view.Active || view.Online || view.Updated != 0 || view.Owner != addr || view.Domain != "lp-fixture-my-site.example.invalid" || s.db.Log[1] != "legacy event" {
+	view := s.serviceViewLocked(saved, time.Now().Unix())
+	if view.Active || view.Online || view.Updated != 0 || view.Owner != addr || view.ControlRevision != 1 || view.Domain != "lp-fixture-my-site.example.invalid" || s.db.Log[1] != "legacy event" {
 		t.Fatalf("invalid restored service: %+v", view)
 	}
 	in := contract.Input{Name: addr, Password: "sample-password-725"}

@@ -2,9 +2,12 @@
 package contract
 
 import (
+	"errors"
 	"fmt"
 	"net/mail"
+	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -16,6 +19,30 @@ const (
 	LeaseLifetime       = 90 // seconds without heartbeat before lease expires
 	ProtocolHTTP        = "http"
 	ProtocolTCP         = "tcp"
+	StopReasonAdmin     = "admin"
+	StopReasonUser      = "user"
+	SessionInteractive  = "interactive"
+	SessionDevice       = "device"
+)
+
+// Structured API error codes shared between control plane and desktop supervisor.
+const (
+	CodeSessionExpired      = "SESSION_EXPIRED"
+	CodeDeviceRevoked       = "DEVICE_REVOKED"
+	CodeDeviceExpired       = "DEVICE_EXPIRED"
+	CodeMemberRevoked       = "MEMBER_REVOKED"
+	CodeAdminStopped        = "ADMIN_STOPPED"
+	CodeUserStopped         = "USER_STOPPED"
+	CodeLeaseExpired        = "LEASE_EXPIRED"
+	CodeLeaseConflict       = "LEASE_CONFLICT"
+	CodeServiceDeleted      = "SERVICE_DELETED"
+	CodePortNotAllowed      = "PORT_NOT_ALLOWED"
+	CodeConfigChanged       = "CONFIG_CHANGED"
+	CodeTxConflict          = "TX_CONFLICT"
+	CodeTargetOffline       = "TARGET_OFFLINE"
+	CodeReauthRequired      = "REAUTH_REQUIRED"
+	CodeStoppedNotPersisted = "STOPPED_NOT_PERSISTED"
+	CodeRateLimited         = "RATE_LIMITED"
 )
 
 var (
@@ -28,20 +55,31 @@ var (
 )
 
 type Input struct {
-	Name          string `json:"name,omitempty"`
-	Handle        string `json:"handle,omitempty"`
-	Password      string `json:"password,omitempty"`
-	Code          string `json:"code,omitempty"`
-	Ports         []int  `json:"ports,omitempty"`
-	AllowAllPorts bool   `json:"allowAllPorts,omitempty"`
-	Alias         string `json:"alias,omitempty"`
-	Protocol      string `json:"protocol,omitempty"`
-	Port          int    `json:"port,omitempty"`
-	RewriteLocal  *bool  `json:"rewriteLocal,omitempty"`
-	Shared        bool   `json:"shared,omitempty"`
-	ID            string `json:"id,omitempty"`
-	Lease         string `json:"lease,omitempty"`
-	BindPort      int    `json:"bindPort,omitempty"`
+	Name            string `json:"name,omitempty"`
+	Handle          string `json:"handle,omitempty"`
+	Password        string `json:"password,omitempty"`
+	Code            string `json:"code,omitempty"`
+	Ports           []int  `json:"ports,omitempty"`
+	AllowAllPorts   bool   `json:"allowAllPorts,omitempty"`
+	Alias           string `json:"alias,omitempty"`
+	Protocol        string `json:"protocol,omitempty"`
+	Port            int    `json:"port,omitempty"`
+	RewriteLocal    *bool  `json:"rewriteLocal,omitempty"`
+	Shared          bool   `json:"shared,omitempty"`
+	ID              string `json:"id,omitempty"`
+	Lease           string `json:"lease,omitempty"`
+	BindPort        int    `json:"bindPort,omitempty"`
+	DeviceID        string `json:"deviceId,omitempty"`
+	DeviceToken     string `json:"deviceToken,omitempty"`
+	DeviceName      string `json:"deviceName,omitempty"`
+	RememberDevice  *bool  `json:"rememberDevice,omitempty"`
+	Auto            bool   `json:"auto,omitempty"`
+	AutoStart       *bool  `json:"autoStart,omitempty"`
+	ControlRevision uint64 `json:"controlRevision,omitempty"`
+	RequestID       string `json:"requestId,omitempty"`
+	Ticket          string `json:"ticket,omitempty"`
+	LaunchOnStartup *bool  `json:"launchOnStartup,omitempty"`
+	StartMinimized  *bool  `json:"startMinimized,omitempty"`
 }
 
 type User struct {
@@ -52,15 +90,27 @@ type User struct {
 	Expires       int64  `json:"expires,omitempty"`
 }
 
+type Device struct {
+	ID          string `json:"id"`
+	Owner       string `json:"owner,omitempty"`
+	Name        string `json:"name"`
+	Created     int64  `json:"created"`
+	LastUsed    int64  `json:"lastUsed"`
+	IdleExpires int64  `json:"idleExpires"`
+	Current     bool   `json:"current,omitempty"`
+}
+
 type Service struct {
-	ID           string `json:"id"`
-	Owner        string `json:"owner"`
-	OwnerHandle  string `json:"ownerHandle,omitempty"`
-	Alias        string `json:"alias"`
-	Protocol     string `json:"protocol,omitempty"` // "http" or "tcp"
-	Port         int    `json:"port"`
-	RewriteLocal bool   `json:"rewriteLocal,omitempty"`
-	Shared       bool   `json:"shared,omitempty"`
+	ID              string `json:"id"`
+	Owner           string `json:"owner"`
+	OwnerHandle     string `json:"ownerHandle,omitempty"`
+	Alias           string `json:"alias"`
+	Protocol        string `json:"protocol,omitempty"` // "http" or "tcp"
+	Port            int    `json:"port"`
+	RewriteLocal    bool   `json:"rewriteLocal,omitempty"`
+	Shared          bool   `json:"shared,omitempty"`
+	StopReason      string `json:"stopReason,omitempty"`      // "", "admin", "user"
+	ControlRevision uint64 `json:"controlRevision,omitempty"` // increments on stop/resume/config change
 	// Runtime fields computed by control plane (not persisted as active state).
 	Domain  string `json:"domain,omitempty"`
 	URL     string `json:"url,omitempty"`
@@ -76,12 +126,15 @@ func (s Service) EffectiveProtocol() string {
 	return ProtocolHTTP
 }
 
+func ValidProtocol(proto string) bool {
+	return proto == "" || proto == ProtocolHTTP || proto == ProtocolTCP
+}
+
 func (s Service) Valid() bool {
-	proto := s.EffectiveProtocol()
 	return aliasPattern.MatchString(s.Alias) &&
 		idPattern.MatchString(s.ID) &&
 		s.Port >= 1 && s.Port <= 65535 &&
-		(proto == ProtocolHTTP || proto == ProtocolTCP)
+		ValidProtocol(s.Protocol)
 }
 
 func (s Service) LocalAddress() string {
@@ -110,6 +163,36 @@ func ValidDomain(d string) bool {
 
 func ValidAffix(a string) bool {
 	return affixPattern.MatchString(a)
+}
+
+// ValidatePortalURL normalizes and validates a strict portal origin URL.
+// When allowHTTP is false, only HTTPS origins without credentials, paths, query,
+// or fragments are accepted.
+func ValidatePortalURL(raw string, allowHTTP bool) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return "", errors.New("控制台地址无效，仅支持纯 Origin（例如 https://example.com）")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && (!allowHTTP || scheme != "http") {
+		return "", errors.New("控制台地址必须使用 HTTPS")
+	}
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return "", errors.New("控制台端口无效")
+		}
+		if (scheme == "https" && n == 443) || (scheme == "http" && n == 80) {
+			port = ""
+		}
+	}
+	if port != "" {
+		return scheme + "://" + host + ":" + port, nil
+	}
+	return scheme + "://" + host, nil
 }
 
 // SanitizeHandle derives a DNS-safe handle from an email or label.
@@ -167,23 +250,29 @@ type DomainPolicy struct {
 }
 
 type Status struct {
-	Me       User         `json:"me"`
-	Members  []User       `json:"members"`
-	Services []Service    `json:"services"`
-	History  []string     `json:"history"`
-	Domain   DomainPolicy `json:"domain"`
+	Me            User         `json:"me"`
+	Members       []User       `json:"members"`
+	Services      []Service    `json:"services"`
+	Devices       []Device     `json:"devices,omitempty"`
+	History       []string     `json:"history"`
+	Domain        DomainPolicy `json:"domain"`
+	SessionKind   string       `json:"sessionKind,omitempty"`
+	DeviceID      string       `json:"deviceId,omitempty"`
+	ElevatedUntil int64        `json:"elevatedUntil,omitempty"`
 }
 
 // Grant is issued to the publishing desktop client when claiming a service.
 type Grant struct {
-	Service    Service  `json:"service"`
-	Lease      string   `json:"lease"`
-	FRPUser    string   `json:"frpUser"`
-	FRPToken   string   `json:"frpToken"`
-	ProxyName  string   `json:"proxyName"`
-	Domain     string   `json:"domain,omitempty"`
-	SecretKey  string   `json:"secretKey,omitempty"`
-	AllowUsers []string `json:"allowUsers,omitempty"`
+	Service         Service  `json:"service"`
+	LeaseID         string   `json:"leaseId,omitempty"`
+	Lease           string   `json:"lease"`
+	FRPUser         string   `json:"frpUser"`
+	FRPToken        string   `json:"frpToken"`
+	ProxyName       string   `json:"proxyName"`
+	Domain          string   `json:"domain,omitempty"`
+	SecretKey       string   `json:"secretKey,omitempty"`
+	AllowUsers      []string `json:"allowUsers,omitempty"`
+	ControlRevision uint64   `json:"controlRevision,omitempty"`
 }
 
 // VisitorGrant is issued to a remote desktop client connecting to an online TCP service.

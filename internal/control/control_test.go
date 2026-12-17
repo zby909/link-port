@@ -119,16 +119,22 @@ func TestControlAuthAndDomainAllocation(t *testing.T) {
 	}
 
 	// Bob cannot claim or delete alice's service.
-	call(bob, "claim", contract.Input{ID: svcAlice.ID, Port: 4318}, 403, nil)
+	call(bob, "claim", contract.Input{ID: svcAlice.ID, Port: 4318, ControlRevision: svcAlice.ControlRevision}, 403, nil)
 	call(bob, "delete", contract.Input{ID: svcAlice.ID}, 404, nil)
+
+	// Missing/zero ControlRevision on claim is rejected with 409 CONFIG_CHANGED.
+	call(alice, "claim", contract.Input{ID: svcAlice.ID, Port: 4318}, 409, nil)
 
 	// Alice claims and cannot double-claim.
 	var g contract.Grant
-	call(alice, "claim", contract.Input{ID: svcAlice.ID, Port: 4318}, 200, &g)
-	if g.Domain != svcAlice.Domain || g.FRPUser != "alice" || g.FRPToken == "" {
+	call(alice, "claim", contract.Input{ID: svcAlice.ID, Port: 4318, ControlRevision: svcAlice.ControlRevision}, 200, &g)
+	if g.Domain != svcAlice.Domain || g.FRPUser != "pub-alice" || g.FRPToken == "" {
 		t.Fatalf("unexpected grant: %+v", g)
 	}
-	call(alice, "claim", contract.Input{ID: svcAlice.ID, Port: 4318}, 409, nil)
+	call(alice, "claim", contract.Input{ID: svcAlice.ID, Port: 4318, ControlRevision: svcAlice.ControlRevision}, 409, nil)
+
+	// Invalid protocol is strictly rejected.
+	call(alice, "create", contract.Input{Alias: "badproto", Port: 4318, Protocol: "udp"}, 400, nil)
 
 	// Heartbeat succeeds for owner, fails after admin stop.
 	call(alice, "heartbeat", contract.Input{ID: svcAlice.ID, Lease: g.Lease}, 200, nil)
@@ -183,13 +189,27 @@ func TestEdgeHeaderSecurity(t *testing.T) {
 		t.Fatalf("expected 404 for unknown subdomain with valid edge key, got %d", rec2.Code)
 	}
 
+	// Before StartTunnel, /healthz must return 503 (not ready).
+	reqPre := httptest.NewRequest("GET", "http://127.0.0.1:3000/healthz", nil)
+	reqPre.Host = "172.18.0.5:3000"
+	recPre := httptest.NewRecorder()
+	h.ServeHTTP(recPre, reqPre)
+	if recPre.Code != 503 {
+		t.Fatalf("expected 503 before StartTunnel, got %d %s", recPre.Code, recPre.Body.String())
+	}
+
+	if err := s.StartTunnel(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
 	// Container / bridge IP / IPv6 / internal hostname probes to /healthz must return 200.
 	for _, host := range []string{"172.18.0.5:3000", "10.0.0.9:3000", "[::1]:3000", "q2-docker-app:3000", "portal.example.test"} {
 		req := httptest.NewRequest("GET", "http://127.0.0.1:3000/healthz", nil)
 		req.Host = host
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"version":"3.0"`) {
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"version":"3.1"`) {
 			t.Fatalf("healthz for host %q failed: %d %s", host, rec.Code, rec.Body.String())
 		}
 	}
@@ -211,6 +231,16 @@ func TestEdgeHeaderSecurity(t *testing.T) {
 		t.Fatalf("expected relayed /healthz to dispatch to serveSubdomain (404), got %d", recRelay.Code)
 	}
 
+	// Shutting down must immediately make /healthz return 503.
+	s.SetShuttingDown()
+	reqShut := httptest.NewRequest("GET", "http://127.0.0.1:3000/healthz", nil)
+	reqShut.Host = "portal.example.test"
+	recShut := httptest.NewRecorder()
+	h.ServeHTTP(recShut, reqShut)
+	if recShut.Code != 503 {
+		t.Fatalf("expected 503 after SetShuttingDown, got %d %s", recShut.Code, recShut.Body.String())
+	}
+
 	// Uppercase / padded LINKPORT_ADMIN_SHA256 must normalize cleanly so admin can log in.
 	upperSrv, err := New(filepath.Join(t.TempDir(), "state.json"), "  "+strings.ToUpper(digest("admin-secret-key-123"))+"\n")
 	if err != nil {
@@ -224,5 +254,146 @@ func TestEdgeHeaderSecurity(t *testing.T) {
 	upperSrv.ServeHTTP(loginRec, loginReq)
 	if loginRec.Code != 200 {
 		t.Fatalf("expected uppercase admin hash login 200, got %d %s", loginRec.Code, loginRec.Body.String())
+	}
+}
+
+func TestDeviceAuthElevateIdempotentClaimAndStopReasons(t *testing.T) {
+	const adminKey = "admin-key-device-test-123456"
+	const alicePass = "alice-pass-device-test-123456"
+	file := filepath.Join(t.TempDir(), "state.json")
+	s, err := New(file, digest(adminKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Configure("https://portal.example.test", "example.test", "lp-", "", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	cookies := map[string]*http.Cookie{}
+	call := func(who, action string, in contract.Input, want int, out any) {
+		t.Helper()
+		b, _ := json.Marshal(in)
+		r := httptest.NewRequest("POST", "https://portal.example.test/api/"+action, bytes.NewReader(b))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-LinkPort", "1")
+		if c := cookies[who]; c != nil {
+			r.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, r)
+		if rec.Code != want {
+			t.Fatalf("%s /api/%s got %d (want %d): %s", who, action, rec.Code, want, rec.Body.String())
+		}
+		for _, c := range rec.Result().Cookies() {
+			cookies[who] = c
+		}
+		if out != nil {
+			if err := json.Unmarshal(rec.Body.Bytes(), out); err != nil {
+				t.Fatalf("unmarshal %s: %v", action, err)
+			}
+		}
+	}
+
+	call("admin", "login", contract.Input{Name: "admin", Password: adminKey}, 200, nil)
+	var inv struct{ Code string }
+	call("admin", "invite", contract.Input{Name: "alice@co.test", Handle: "alice", AllowAllPorts: true}, 200, &inv)
+	call("alice-web", "login", contract.Input{Name: "alice@co.test", Password: alicePass, Code: inv.Code}, 200, nil)
+
+	var svc contract.Service
+	call("alice-web", "create", contract.Input{Alias: "app", Protocol: "http", Port: 4318}, 200, &svc)
+
+	// Issue a persistent device credential from interactive session.
+	var devOut struct {
+		DeviceID    string `json:"deviceId"`
+		DeviceToken string `json:"deviceToken"`
+	}
+	call("alice-web", "device/issue", contract.Input{DeviceName: "Office-PC"}, 200, &devOut)
+	if devOut.DeviceID == "" || devOut.DeviceToken == "" {
+		t.Fatalf("missing device credentials: %+v", devOut)
+	}
+
+	// Authenticate as device session on a fresh cookie identity.
+	call("alice-dev", "device/auth", contract.Input{DeviceID: devOut.DeviceID, DeviceToken: devOut.DeviceToken}, 200, nil)
+
+	// Device session must NOT be accepted by browser SSO bridge.
+	h := s.Entries(http.NotFoundHandler())
+	reqBridge := httptest.NewRequest("GET", "https://portal.example.test/auth/bridge?host=lp-alice-app.example.test&next=%2F", nil)
+	reqBridge.AddCookie(cookies["alice-dev"])
+	recBridge := httptest.NewRecorder()
+	h.ServeHTTP(recBridge, reqBridge)
+	if recBridge.Code != 302 || !strings.Contains(recBridge.Header().Get("Location"), "/?auth_host=") {
+		t.Fatalf("device session should be rejected by /auth/bridge, got %d %s", recBridge.Code, recBridge.Header().Get("Location"))
+	}
+
+	// Device session can claim with idempotent RequestID.
+	var g1, g2 contract.Grant
+	call("alice-dev", "claim", contract.Input{ID: svc.ID, Port: 4318, ControlRevision: svc.ControlRevision, RequestID: "req-idem-1"}, 200, &g1)
+	call("alice-dev", "claim", contract.Input{ID: svc.ID, Port: 4318, ControlRevision: svc.ControlRevision, RequestID: "req-idem-1"}, 200, &g2)
+	if g1.Lease != g2.Lease || g1.FRPToken != g2.FRPToken {
+		t.Fatalf("idempotent claim should return same grant: %+v vs %+v", g1, g2)
+	}
+	// Different RequestID conflicts.
+	var errBody map[string]string
+	call("alice-dev", "claim", contract.Input{ID: svc.ID, Port: 4318, ControlRevision: svc.ControlRevision, RequestID: "req-other"}, 409, &errBody)
+	if errBody["code"] != contract.CodeLeaseConflict {
+		t.Fatalf("expected LEASE_CONFLICT, got %+v", errBody)
+	}
+
+	// Device session refreshing via device/auth keeps existing lease alive!
+	call("alice-dev", "device/auth", contract.Input{DeviceID: devOut.DeviceID, DeviceToken: devOut.DeviceToken}, 200, nil)
+	call("alice-dev", "heartbeat", contract.Input{ID: svc.ID, Lease: g1.Lease}, 200, nil)
+
+	// Admin stops service -> StopReason=admin, ControlRevision increments (now 2), claim blocked with ADMIN_STOPPED.
+	call("admin", "stop", contract.Input{ID: svc.ID}, 200, nil)
+	errBody = nil
+	call("alice-dev", "claim", contract.Input{ID: svc.ID, Port: 4318, ControlRevision: svc.ControlRevision + 1, RequestID: "req-after-stop"}, 403, &errBody)
+	if errBody["code"] != contract.CodeAdminStopped {
+		t.Fatalf("expected ADMIN_STOPPED, got %+v", errBody)
+	}
+
+	// Un-elevated device session receives REAUTH_REQUIRED on sensitive actions (create/delete/resume/device/revoke).
+	errBody = nil
+	call("alice-dev", "resume", contract.Input{ID: svc.ID, ControlRevision: svc.ControlRevision + 1}, 403, &errBody)
+	if errBody["code"] != contract.CodeReauthRequired {
+		t.Fatalf("expected REAUTH_REQUIRED on resume, got %+v", errBody)
+	}
+	errBody = nil
+	call("alice-dev", "create", contract.Input{Alias: "other", Protocol: "http", Port: 3000}, 403, &errBody)
+	if errBody["code"] != contract.CodeReauthRequired {
+		t.Fatalf("expected REAUTH_REQUIRED on create, got %+v", errBody)
+	}
+
+	// Elevate with password -> missing/zero or stale ControlRevision on resume/update fails with 409 CONFIG_CHANGED!
+	call("alice-dev", "device/elevate", contract.Input{Password: alicePass}, 200, nil)
+	errBody = nil
+	call("alice-dev", "resume", contract.Input{ID: svc.ID}, 409, &errBody)
+	if errBody["code"] != contract.CodeConfigChanged {
+		t.Fatalf("expected CONFIG_CHANGED for zero-revision resume, got %+v", errBody)
+	}
+	errBody = nil
+	call("alice-dev", "update", contract.Input{ID: svc.ID, Shared: true}, 409, &errBody)
+	if errBody["code"] != contract.CodeConfigChanged {
+		t.Fatalf("expected CONFIG_CHANGED for zero-revision update, got %+v", errBody)
+	}
+	var resumed contract.Service
+	call("alice-dev", "resume", contract.Input{ID: svc.ID, ControlRevision: svc.ControlRevision + 1}, 200, &resumed)
+	if resumed.StopReason != "" || resumed.ControlRevision != svc.ControlRevision+2 {
+		t.Fatalf("unexpected resumed service: %+v", resumed)
+	}
+	call("alice-dev", "claim", contract.Input{ID: svc.ID, Port: 4318, ControlRevision: resumed.ControlRevision - 1}, 409, nil)
+	var g3 contract.Grant
+	call("alice-dev", "claim", contract.Input{ID: svc.ID, Port: 4318, ControlRevision: resumed.ControlRevision}, 200, &g3)
+
+	// Separate browser session (not bound to devOut) stays alive when devOut is revoked,
+	// while both alice-dev and the issuing desktop interactive session alice-web are invalidated!
+	call("alice-browser", "login", contract.Input{Name: "alice@co.test", Password: alicePass}, 200, nil)
+	call("alice-browser", "device/revoke", contract.Input{DeviceID: devOut.DeviceID}, 200, nil)
+	call("alice-browser", "state", contract.Input{}, 200, nil)
+	call("alice-web", "state", contract.Input{}, 401, nil)
+	call("alice-dev", "heartbeat", contract.Input{ID: svc.ID, Lease: g3.Lease}, 401, nil)
+	errBody = nil
+	call("alice-dev", "device/auth", contract.Input{DeviceID: devOut.DeviceID, DeviceToken: devOut.DeviceToken}, 401, &errBody)
+	if errBody["code"] != contract.CodeDeviceRevoked {
+		t.Fatalf("expected DEVICE_REVOKED, got %+v", errBody)
 	}
 }

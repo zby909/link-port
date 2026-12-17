@@ -16,7 +16,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/cookiejar"
-	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -113,9 +112,9 @@ func main() {
 	flag.StringVar(&archive, "archive", "", "LPB1 encrypted roster file")
 	flag.StringVar(&codes, "out", "", "new private invitation file (restore only)")
 	flag.Parse()
-	u, err := url.Parse(base)
-	ensure(err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil && u.RawQuery == "" && u.Fragment == "" && (u.Path == "" || u.Path == "/"), "HTTPS origin required")
-	base = strings.TrimSuffix(base, "/")
+	normalized, err := contract.ValidatePortalURL(base, false)
+	ensure(err == nil, "HTTPS origin required")
+	base = normalized
 	ensure(keyFile != "" && archive != "" && flag.NArg() == 1, "usage: roster -key-file KEY -archive FILE [-out CODES] save|restore")
 	key = strings.TrimSpace(string(read(keyFile)))
 	ensure(len(key) == 64, "invalid administrator key length")
@@ -124,7 +123,12 @@ func main() {
 	s := fetch()
 	switch flag.Arg(0) {
 	case "save":
+		s.Devices = nil
+		for _, m := range s.Members {
+			ensure(m.Expires == 0, "pending/unactivated member "+m.Name+" must activate or be revoked before backup")
+		}
 		raw := jsonBytes(s)
+		ensure(len(raw) <= 2<<20, "backup exceeds 2 MiB restore limit")
 		putNew(archive, seal(raw))
 		ensure(bytes.Equal(unseal(archive), raw), "verification failed")
 		fmt.Printf("Verified encrypted backup (%d members, %d services).\n", len(s.Members), len(s.Services))
@@ -154,6 +158,8 @@ func main() {
 			v.Domain = ""
 			v.URL = ""
 			v.OwnerHandle = ""
+			v.StopReason = ""
+			v.ControlRevision = 0
 		}
 		putNew(codes, []byte(private.String()))
 		var totals struct{ Members, Services int }

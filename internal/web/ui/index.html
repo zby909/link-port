@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>LinkPort 3.0 · 私有 FRP 隧道网关</title>
+    <title>LinkPort 3.1 · 私有 FRP 隧道网关</title>
     <link rel="stylesheet" href="/style.css" />
     <script defer src="/app.js"></script>
   </head>
@@ -23,13 +23,13 @@
         ><span class="mode">管理控制台</span><span class="grow"></span
         ><span id="who"></span
         ><button class="minor" id="logout" hidden>退出登录</button
-        ><button class="minor" id="exit" hidden>关闭程序</button>
+        ><button class="minor danger" id="exit" hidden>退出后台程序</button>
       </nav>
     </header>
     <main>
       <section id="welcome" hidden>
         <article class="intro">
-          <small>LINKPORT 3.0 &nbsp; / &nbsp; PRIVATE FRP GATEWAY</small>
+          <small>LINKPORT 3.1 &nbsp; / &nbsp; PRIVATE FRP GATEWAY</small>
           <h1>随处访问<br />本机服务。</h1>
           <svg
             class="route"
@@ -72,11 +72,12 @@
             </g>
           </svg>
           <p>
-            基于 FRP 加密隧道：Web 应用自动分配带用户名的独立 HTTPS 域名（完整支持全栈 API、WebSocket、SSE），纯 TCP（SSH / 数据库 / RDP）通过桌面端安全接入。所有访问强制统一账号登录。
+            基于 FRP 加密隧道：Web 应用自动分配带用户名的独立 HTTPS 域名（完整支持全栈 API、WebSocket、SSE），纯 TCP（SSH / 数据库 / RDP）通过桌面端安全接入。Windows 桌面端支持任务栏托盘常驻、断网与服务重启自动恢复。
           </p>
         </article>
         <div class="formbox">
           <div id="ssoBanner" class="banner" hidden></div>
+          <div id="portalBanner" class="banner" hidden></div>
           <div class="tabs">
             <button class="tab on" id="signin">登录</button
             ><button class="tab" id="signup">接受邀请</button>
@@ -110,6 +111,10 @@
                 placeholder="至少 12 位"
                 required
             /></label>
+            <label class="check" id="rememberWrap" hidden
+              ><input type="checkbox" id="rememberDevice" checked />
+              记住本机设备（支持任务栏后台常驻、休眠与重启后自动恢复）</label
+            >
             <button class="primary fill" id="authenticate">进入控制台 ↗</button>
           </form>
           <p class="note" id="loginhelp">
@@ -127,14 +132,24 @@
           <button id="add" class="primary">＋ 添加服务</button>
         </div>
         <p id="summary"></p>
+        <div id="deskBar" class="desk-bar" hidden>
+          <div id="deskBarInfo" class="note"></div>
+          <div class="actions">
+            <label class="check inline-check" id="autostartWrap" hidden
+              ><input type="checkbox" id="launchOnStartup" />开机自启</label
+            >
+            <button class="minor" id="btnReconnect">立即重连</button>
+            <button class="minor" id="btnPause">暂停全部</button>
+          </div>
+        </div>
         <div id="tabs" class="tabs" hidden></div>
         <div id="list"></div>
         <p class="note" id="advice"></p>
         <aside id="downloads" hidden>
           <div>
-            <strong>下载桌面客户端（内嵌 FRP 客户端，单文件即用）</strong>
+            <strong>下载桌面客户端（内嵌 FRP，Windows 支持系统托盘后台挂机）</strong>
             <div class="note">
-              在提供服务的公司电脑运行以发布 Web / TCP 隧道；在外网电脑运行可接入远程 TCP（SSH / 数据库 / RDP）。访问 Web 独立域名只需浏览器。
+              在提供服务的公司电脑运行以发布 Web / TCP 隧道（无黑框、任务栏托盘常驻、支持开机自启与自动重连）；在外网电脑运行可接入远程 TCP。访问 Web 独立域名只需浏览器。
             </div>
           </div>
           <div class="actions">
@@ -265,17 +280,39 @@
               max="65535"
               placeholder="留空自动分配，或填写如 10022、13306"
           /></label>
+          <label class="check" id="connectAutoWrap" hidden
+            ><input type="checkbox" id="connectAutoStart" />
+            固定端口开机与断网后自动恢复映射</label
+          >
           <p class="note">
             建立后，直接用 SSH / Navicat / 远程桌面连接 127.0.0.1:&lt;映射端口&gt; 即可，全程经 443 WSS 加密中转。
           </p>
           <button class="primary fill">开启本地映射</button>
         </form>
+
+        <form id="reauthForm" hidden>
+          <p class="note" style="margin-top: 0">
+            当前处于后台设备登录状态。修改服务配置或恢复已暂停的服务需要重新验证一次密码（验证通过后 15 分钟内免重输，不影响正在运行的隧道）。
+          </p>
+          <label
+            >账号密码<input
+              type="password"
+              id="reauthPassword"
+              name="password"
+              minlength="12"
+              maxlength="256"
+              autocomplete="current-password"
+              placeholder="请输入你的 LinkPort 登录密码"
+              required
+          /></label>
+          <button class="primary fill">验证并继续</button>
+        </form>
       </dialog>
       <div role="status" id="toast" hidden></div>
     </main>
     <footer>
-      <span id="buildVersion">LinkPort &nbsp; 3.0</span
-      ><span>FRP 隧道 · 邀请制 · 统一登录隔离</span>
+      <span id="buildVersion">LinkPort &nbsp; 3.1</span
+      ><span>FRP 隧道 · 托盘常驻 · 邀请制 · 统一登录隔离</span>
     </footer>
   </body>
 </html>
