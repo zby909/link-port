@@ -28,8 +28,19 @@ jobs:
 
       - name: Run go vet and race-checked test suite
         run: |
+          set -o pipefail
           go vet ./...
-          go test -race -count=1 ./...
+          if ! go test -race -count=1 ./... 2>&1 | tee /tmp/go-test.log; then
+            {
+              echo "### Verify Failure (go test -race)"
+              echo '```text'
+              tail -n 120 /tmp/go-test.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            summary="$(grep -E 'FAIL:|DATA RACE|--- FAIL:|panic:' /tmp/go-test.log | head -n 10 | tr '\n' ' | ')"
+            echo "::error title=go test -race failed::${summary:-see step summary}"
+            exit 1
+          fi
 
       - name: Verify CGO_ENABLED=0 Windows GUI & Linux cross-compilation
         run: |

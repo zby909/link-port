@@ -522,8 +522,10 @@ func modifyVhostResponse(res *http.Response) error {
 		return nil
 	}
 
-	// 1. Always protect authenticated private subdomain responses from shared CDN
-	// caches and upstream Clear-Site-Data / reserved cookie tampering.
+	// 1. Capture upstream no-transform directive BEFORE enforcing private, no-store,
+	// and protect authenticated private subdomain responses from shared CDN caches
+	// and upstream Clear-Site-Data / reserved cookie tampering.
+	hasNoTransform := hasHeaderToken(res.Header.Values("Cache-Control"), "no-transform")
 	if res.StatusCode != http.StatusSwitchingProtocols {
 		forcePrivateNoStore(res.Header)
 	}
@@ -573,7 +575,7 @@ func modifyVhostResponse(res *http.Response) error {
 	if res.Request.Method != http.MethodGet || res.StatusCode != http.StatusOK {
 		return nil
 	}
-	if res.Header.Get("Content-Range") != "" || hasHeaderToken(res.Header.Values("Cache-Control"), "no-transform") {
+	if res.Header.Get("Content-Range") != "" || hasNoTransform {
 		return nil
 	}
 	mediaType, params, err := mime.ParseMediaType(res.Header.Get("Content-Type"))

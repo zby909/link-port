@@ -43,8 +43,9 @@ func TestEndToEndFRPHTTPAndTCP(t *testing.T) {
 	}
 	defer gate.Close()
 
-	// Start the public portal HTTP server on loopback.
-	portalSrv := httptest.NewServer(gate.Entries(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// Start the public portal HTTP server on loopback AFTER ConfigureTestHTTP
+	// so portal config fields strictly happen-before any concurrent handler reads.
+	portalSrv := httptest.NewUnstartedServer(gate.Entries(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			gate.ServeHTTP(w, r)
 			return
@@ -52,12 +53,12 @@ func TestEndToEndFRPHTTPAndTCP(t *testing.T) {
 		w.WriteHeader(200)
 		_, _ = w.Write([]byte("portal-ui"))
 	})))
-	defer portalSrv.Close()
-
-	portalURL := portalSrv.URL
+	portalURL := "http://" + portalSrv.Listener.Addr().String()
 	if err := gate.ConfigureTestHTTP(portalURL, "example.test", "lp-"); err != nil {
 		t.Fatal(err)
 	}
+	portalSrv.Start()
+	defer portalSrv.Close()
 
 	// Helper to invoke portal JSON APIs with per-user cookies.
 	userCookies := map[string]*http.Cookie{}

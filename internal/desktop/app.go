@@ -184,6 +184,7 @@ type App struct {
 	needsLogin        bool
 	lastError         string
 	shuttingDown      bool
+	wgWaiting         bool
 
 	interactiveClient *http.Client
 	deviceClient      *http.Client
@@ -310,11 +311,22 @@ func (a *App) PortalURL() string {
 func (a *App) Start(ctx context.Context) {
 	bgCtx, cancel := context.WithCancel(ctx)
 	a.mu.Lock()
+	if a.stopBg != nil || a.shuttingDown {
+		a.mu.Unlock()
+		cancel()
+		return
+	}
 	a.stopBg = cancel
 	hasDev := a.hasDevice
+	if !a.wgWaiting {
+		a.wg.Add(1)
+		go func() {
+			defer a.wg.Done()
+			a.supervisorLoop(bgCtx)
+		}()
+	}
 	a.mu.Unlock()
 
-	go a.supervisorLoop(bgCtx)
 	a.notifySummary()
 	if hasDev {
 		a.TriggerReconcile()
@@ -678,9 +690,10 @@ func (a *App) EnsureAuthenticated(ctx context.Context) error {
 		if resp.User != "" {
 			a.user = resp.User
 		}
+		readyUser := a.user
 		a.mu.Unlock()
 
-		a.logger.Logf("后台设备会话已就绪（账号 %s）", a.user)
+		a.logger.Logf("后台设备会话已就绪（账号 %s）", readyUser)
 		a.notifySummary()
 		return nil, nil
 	})
@@ -745,9 +758,16 @@ func (a *App) stopPubJob(job *pubJob, client *http.Client, notifyServer bool) {
 			job.handle.Stop()
 		}
 		if notifyServer && job.lease != "" && client != nil {
-			a.wg.Add(1)
+			a.mu.Lock()
+			tracked := !a.wgWaiting
+			if tracked {
+				a.wg.Add(1)
+			}
+			a.mu.Unlock()
 			go func() {
-				defer a.wg.Done()
+				if tracked {
+					defer a.wg.Done()
+				}
 				ctx, cancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
 				defer cancel()
 				a.postWithClient(ctx, client, "release", contract.Input{ID: job.service.ID, Lease: job.lease})
@@ -768,9 +788,16 @@ func (a *App) stopVisJob(job *visJob, client *http.Client, notifyServer bool) {
 			job.handle.Stop()
 		}
 		if notifyServer && job.grantID != "" && client != nil {
-			a.wg.Add(1)
+			a.mu.Lock()
+			tracked := !a.wgWaiting
+			if tracked {
+				a.wg.Add(1)
+			}
+			a.mu.Unlock()
 			go func() {
-				defer a.wg.Done()
+				if tracked {
+					defer a.wg.Done()
+				}
 				ctx, cancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
 				defer cancel()
 				a.postWithClient(ctx, client, "disconnect", contract.Input{ID: job.grantID})
@@ -947,6 +974,7 @@ func (a *App) Shutdown() {
 		return
 	}
 	a.shuttingDown = true
+	a.pauseGen++
 	stopBg := a.stopBg
 	a.mu.Unlock()
 
@@ -955,6 +983,10 @@ func (a *App) Shutdown() {
 	}
 	a.logger.Logf("正在优雅退出 LinkPort 桌面端...")
 	a.stopAllActive(true)
+
+	a.mu.Lock()
+	a.wgWaiting = true
+	a.mu.Unlock()
 
 	done := make(chan struct{})
 	go func() {
@@ -1512,10 +1544,9 @@ func (a *App) startPublishWithGen(ctx context.Context, in contract.Input, userIn
 		a.notifySummary()
 		return rejected("启动 FRP 隧道失败：" + err.Error())
 	}
-	job.handle = h
-
 	// Phase 3: re-acquire lock, verify generation & pause state, commit job & approved auto-start state.
 	a.mu.Lock()
+	job.handle = h
 	if a.shuttingDown || a.paused || a.authGen != authGen || a.pauseGen != startPauseGen || a.svcGen[in.ID] != startSvcGen {
 		a.mu.Unlock()
 		a.stopPubJob(job, client, true)
@@ -1543,10 +1574,11 @@ func (a *App) startPublishWithGen(ctx context.Context, in contract.Input, userIn
 			_ = saveConfig(a.cfgPath, a.cfg)
 		}
 	}
+	if !a.wgWaiting {
+		a.wg.Add(1)
+		go a.keepPubAlive(hbCtx, job)
+	}
 	a.mu.Unlock()
-
-	a.wg.Add(1)
-	go a.keepPubAlive(hbCtx, job)
 
 	st := h.Status()
 	a.logger.Logf("隧道 %s（127.0.0.1:%d）已启动，当前阶段：%s", g.Service.Alias, g.Service.Port, st.Phase)
@@ -1566,16 +1598,16 @@ func (a *App) onPubFinished(job *pubJob, client *http.Client) {
 	if job.cancel != nil {
 		job.cancel()
 	}
-	st := tunnel.Status{}
-	if job.handle != nil {
-		st = job.handle.Status()
-	}
 
 	shouldReconcile := false
 	a.mu.Lock()
 	isCurrent := a.pubs[job.service.ID] == job
 	if isCurrent {
 		delete(a.pubs, job.service.ID)
+		var st tunnel.Status
+		if job.handle != nil {
+			st = job.handle.Status()
+		}
 		if !a.shuttingDown && !a.paused && a.authGen == job.authGen {
 			if st.Error != "" {
 				cur := a.pubNotes[job.service.ID]
@@ -1853,13 +1885,12 @@ func (a *App) startVisitorWithGen(ctx context.Context, in contract.Input, userIn
 	}
 
 	st := h.Status()
+	a.mu.Lock()
 	job.handle = h
 	job.bindAddr = st.BindAddr
 	if _, portStr, ok := strings.Cut(st.BindAddr, ":"); ok {
 		fmt.Sscanf(portStr, "%d", &job.bindPort)
 	}
-
-	a.mu.Lock()
 	if a.shuttingDown || a.paused || a.authGen != authGen || a.pauseGen != startPauseGen || a.svcGen[in.ID] != startSvcGen {
 		a.mu.Unlock()
 		a.stopVisJob(job, client, true)
@@ -1884,10 +1915,11 @@ func (a *App) startVisitorWithGen(ctx context.Context, in contract.Input, userIn
 			_ = saveConfig(a.cfgPath, a.cfg)
 		}
 	}
+	if !a.wgWaiting {
+		a.wg.Add(1)
+		go a.keepVisitorAlive(hbCtx, job)
+	}
 	a.mu.Unlock()
-
-	a.wg.Add(1)
-	go a.keepVisitorAlive(hbCtx, job)
 	a.logger.Logf("远程 TCP 服务 %s 已映射到本地 %s", vg.Service.Alias, st.BindAddr)
 	a.notifySummary()
 

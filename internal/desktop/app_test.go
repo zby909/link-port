@@ -373,13 +373,21 @@ func TestDesktopRealServerRestartRecoveryAndAdminStop(t *testing.T) {
 	}
 	postPortal(adminCookie2, "device/revoke", contract.Input{DeviceID: devCred.DeviceID}, nil)
 	app.TriggerReconcile()
-	time.Sleep(400 * time.Millisecond)
-	app.mu.Lock()
-	hasDevAfter := app.hasDevice
-	hasIntAfter := app.hasInteractive
-	needsLoginAfter := app.needsLogin
-	pubsAfter := len(app.pubs)
-	app.mu.Unlock()
+	revokeDeadline := time.Now().Add(5 * time.Second)
+	var hasDevAfter, hasIntAfter, needsLoginAfter bool
+	var pubsAfter int
+	for time.Now().Before(revokeDeadline) {
+		app.mu.Lock()
+		hasDevAfter = app.hasDevice
+		hasIntAfter = app.hasInteractive
+		needsLoginAfter = app.needsLogin
+		pubsAfter = len(app.pubs)
+		app.mu.Unlock()
+		if !hasDevAfter && !hasIntAfter && needsLoginAfter && pubsAfter == 0 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	if hasDevAfter || hasIntAfter || !needsLoginAfter || pubsAfter != 0 {
 		t.Fatalf("revoked device was not fully cleared/stopped: hasDev=%v hasInt=%v needsLogin=%v pubs=%d",
 			hasDevAfter, hasIntAfter, needsLoginAfter, pubsAfter)
