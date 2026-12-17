@@ -37,8 +37,18 @@ jobs:
               tail -n 120 /tmp/go-test.log
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
-            summary="$(grep -E 'FAIL:|DATA RACE|--- FAIL:|panic:' /tmp/go-test.log | head -n 10 | tr '\n' ' | ')"
-            echo "::error title=go test -race failed::${summary:-see step summary}"
+            race_block="$(awk '/WARNING: DATA RACE/{flag=1; n=0} flag{print; n++; if(n>=28 || /^==================$/ && n>1) exit}' /tmp/go-test.log)"
+            if [[ -n "$race_block" ]]; then
+              encoded="${race_block//'%'/'%25'}"
+              encoded="${encoded//$'\r'/}"
+              encoded="${encoded//$'\n'/'%0A'}"
+              echo "::error title=DATA RACE::${encoded}"
+            fi
+            summary="$(grep -E 'FAIL:|--- FAIL:|panic:' /tmp/go-test.log | head -n 10)"
+            encoded_sum="${summary//'%'/'%25'}"
+            encoded_sum="${encoded_sum//$'\r'/}"
+            encoded_sum="${encoded_sum//$'\n'/'%0A'}"
+            echo "::error title=go test -race failed::${encoded_sum:-see step summary}"
             exit 1
           fi
 
