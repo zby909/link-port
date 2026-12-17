@@ -176,17 +176,18 @@ func StartServer(auth Authorizer) (*Server, error) {
 			BindPort:         bindPort,
 			VhostHTTPPort:    vhostPort,
 			VhostHTTPTimeout: 120,
+			UserConnTimeout:  30,
 			Log: v1.LogConfig{
 				To:    "console",
 				Level: "warn",
 			},
 			Transport: v1.ServerTransportConfig{
 				TCPMux:                  boolPtr(true),
-				TCPMuxKeepaliveInterval: 25,
+				TCPMuxKeepaliveInterval: 40,
 				MaxPoolCount:            16,
 				// Follow frp v0.72.1 TCPMux default: disable app-layer Ping timeout
 				// because frpc sets HeartbeatInterval=-1 under TCPMux and uses yamux
-				// keepalive (25s) instead.
+				// keepalive (40s) instead.
 				HeartbeatTimeout: -1,
 			},
 			HTTPPlugins: []v1.HTTPPluginOptions{
@@ -295,7 +296,13 @@ func StartServer(auth Authorizer) (*Server, error) {
 
 			if hasMeta && meta.isHTMLProbe {
 				if p.Out.Header.Get("Range") == "" {
-					p.Out.Header.Del("Accept-Encoding")
+					// Request gzip only so HTML still travels compressed across the tunnel
+					// while remaining decodable by modifyVhostResponse (never br/zstd).
+					if acceptsGzip(p.In.Header.Values("Accept-Encoding")) {
+						p.Out.Header.Set("Accept-Encoding", "gzip")
+					} else {
+						p.Out.Header.Del("Accept-Encoding")
+					}
 				}
 				if inm := p.Out.Header.Get("If-None-Match"); inm != "" {
 					if cleaned, tagged := stripETagTag(inm); tagged {
@@ -522,12 +529,18 @@ func modifyVhostResponse(res *http.Response) error {
 		return nil
 	}
 
-	// 1. Capture upstream no-transform directive BEFORE enforcing private, no-store,
+	// 1. Capture upstream cache directives BEFORE enforcing private cache policy,
 	// and protect authenticated private subdomain responses from shared CDN caches
 	// and upstream Clear-Site-Data / reserved cookie tampering.
-	hasNoTransform := hasHeaderToken(res.Header.Values("Cache-Control"), "no-transform")
+	origCC := res.Header.Values("Cache-Control")
+	hasNoTransform := hasHeaderToken(origCC, "no-transform")
+	hasNoStore := hasHeaderToken(origCC, "no-store")
 	if res.StatusCode != http.StatusSwitchingProtocols {
-		forcePrivateNoStore(res.Header)
+		if canPrivateRevalidate(res, hasNoStore) {
+			setPrivateCacheControl(res.Header, "private, no-cache")
+		} else {
+			forcePrivateNoStore(res.Header)
+		}
 	}
 	sanitizeSubdomainSetCookies(res.Header, meta.domain, meta.reservedCookies)
 

@@ -428,27 +428,27 @@ func (a *App) summaryLocked() Summary {
 	case a.needsLogin:
 		s.Color = TrayRed
 		s.Headline = "需要重新登录"
-		s.Tooltip = "LinkPort 3.1 · 授权失效，请重新登录"
+		s.Tooltip = "LinkPort 3.1.1 · 授权失效，请重新登录"
 	case !authed && !a.hasDevice:
 		s.Color = TrayGray
 		s.Headline = "未登录"
-		s.Tooltip = "LinkPort 3.1 · 未登录（点击打开控制台）"
+		s.Tooltip = "LinkPort 3.1.1 · 未登录（点击打开控制台）"
 	case a.paused:
 		s.Color = TrayGray
 		s.Headline = "已暂停全部隧道"
-		s.Tooltip = "LinkPort 3.1 · 已暂停"
+		s.Tooltip = "LinkPort 3.1.1 · 已暂停"
 	case degraded || (!authed && a.hasDevice):
 		s.Color = TrayYellow
 		s.Headline = fmt.Sprintf("连接/恢复中（%d 在线）", onlinePubs+onlineVis)
-		s.Tooltip = fmt.Sprintf("LinkPort 3.1 · 重连中（%d 项在线）", onlinePubs+onlineVis)
+		s.Tooltip = fmt.Sprintf("LinkPort 3.1.1 · 重连中（%d 项在线）", onlinePubs+onlineVis)
 	case onlinePubs+onlineVis > 0:
 		s.Color = TrayGreen
 		s.Headline = fmt.Sprintf("%d 项发布在线 · %d 项 TCP 映射", onlinePubs, onlineVis)
-		s.Tooltip = fmt.Sprintf("LinkPort 3.1 · %d 发布 / %d TCP 在线", onlinePubs, onlineVis)
+		s.Tooltip = fmt.Sprintf("LinkPort 3.1.1 · %d 发布 / %d TCP 在线", onlinePubs, onlineVis)
 	default:
 		s.Color = TrayGreen
 		s.Headline = "已连接控制台 · 待机中"
-		s.Tooltip = "LinkPort 3.1 · 已连接（暂无活跃隧道）"
+		s.Tooltip = "LinkPort 3.1.1 · 已连接（暂无活跃隧道）"
 	}
 	return s
 }

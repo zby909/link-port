@@ -4,6 +4,7 @@ go 1.27.4
 
 require (
 	github.com/fatedier/frp v0.72.1
+	github.com/fatedier/yamux v0.3.1
 	golang.org/x/net v0.65.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0
@@ -16,7 +17,6 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/coreos/go-oidc/v3 v3.22.0 // indirect
 	github.com/fatedier/golib v0.8.2 // indirect
-	github.com/fatedier/yamux v0.3.1 // indirect
 	github.com/go-jose/go-jose/v4 v4.1.9 // indirect
 	github.com/golang/snappy v0.0.4 // indirect
 	github.com/gorilla/mux v1.8.1 // indirect

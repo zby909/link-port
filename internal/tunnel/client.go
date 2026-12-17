@@ -297,7 +297,7 @@ func newCommonConfig(portalURL, frpUser, frpToken, clientID string) (*v1.ClientC
 		},
 		Transport: v1.ClientTransportConfig{
 			TCPMux:                  boolPtr(true),
-			TCPMuxKeepaliveInterval: 25,
+			TCPMuxKeepaliveInterval: 40,
 			// Explicit -1 to match server HeartbeatTimeout=-1 under TCPMux.
 			HeartbeatInterval: -1,
 			HeartbeatTimeout:  -1,
@@ -340,6 +340,10 @@ func makeConnectorCreator() func(context.Context, *v1.ClientCommonConfig) client
 		cloned := *cfg
 		if cloned.ServerAddr == "127.0.0.1" || cloned.ServerAddr == "localhost" || cloned.ServerAddr == "::1" {
 			cloned.Transport.ProxyURL = ""
+		}
+		if cloned.Transport.TCPMux != nil && *cloned.Transport.TCPMux &&
+			(cloned.Transport.Protocol == "wss" || cloned.Transport.Protocol == "websocket") {
+			return newTunedMuxConnector(ctx, &cloned)
 		}
 		return client.NewConnector(ctx, &cloned)
 	}
@@ -396,6 +400,9 @@ func StartPublisher(opts PublishOptions) (*Handle, error) {
 		if opts.Domain == "" {
 			return nil, errors.New("缺少 Web 隧道域名")
 		}
+		// Pre-warm work connections matching browser parallelism so concurrent
+		// JS/CSS/API requests do not stall waiting for ReqWorkConn round trips.
+		common.Transport.PoolCount = httpPublisherPoolCount
 		p := &v1.HTTPProxyConfig{
 			ProxyBaseConfig: v1.ProxyBaseConfig{
 				Name: opts.ProxyName,
@@ -404,6 +411,13 @@ func StartPublisher(opts PublishOptions) (*Handle, error) {
 					// Strictly enforce loopback-only forwarding.
 					LocalIP:   "127.0.0.1",
 					LocalPort: opts.LocalPort,
+					Plugin: v1.TypedClientPluginOptions{
+						Type: httpGzipPluginName,
+						ClientPluginOptions: &httpGzipPluginOptions{
+							Type:      httpGzipPluginName,
+							LocalPort: opts.LocalPort,
+						},
+					},
 				},
 			},
 			DomainConfig: v1.DomainConfig{

@@ -3,6 +3,7 @@ package control
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -141,6 +143,18 @@ func TestEndToEndFRPHTTPAndTCP(t *testing.T) {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusPartialContent)
 			_, _ = io.WriteString(w, `<script type="module" crossorigin src="/assets/app.js"></script>`)
+		case "/assets/app.js":
+			const assetETag = `W/"app-js-1"`
+			w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+			w.Header().Set("ETag", assetETag)
+			w.Header().Set("Cache-Control", "public, max-age=0")
+			if r.Header.Get("If-None-Match") == assetETag {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			body := strings.Repeat("export const codeupAuto = 'hello-world-bundle';\n", 1500)
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			_, _ = io.WriteString(w, body)
 		case "/api/stream":
 			w.Header().Set("Content-Type", "text/event-stream")
 			flusher := w.(http.Flusher)
@@ -426,6 +440,69 @@ func TestEndToEndFRPHTTPAndTCP(t *testing.T) {
 	respPart.Body.Close()
 	if respPart.StatusCode != 206 || strings.Contains(string(partBytes), "use-credentials") {
 		t.Fatalf("206 HTML should pass through untouched, got %d %s", respPart.StatusCode, string(partBytes))
+	}
+
+	// 4e4. Static JS bundle traverses the FRP tunnel gzipped with Cache-Control: private, no-cache,
+	// revalidates to 304 when authenticated, and returns 401 when unauthenticated.
+	rawClient := &http.Client{
+		Timeout: 8 * time.Second,
+		Transport: &http.Transport{
+			DisableCompression: true,
+		},
+	}
+	rJS, _ := http.NewRequest("GET", portalURL+"/assets/app.js", nil)
+	rJS.Host = webSvc.Domain
+	rJS.Header.Set("Accept-Encoding", "gzip, deflate, br")
+	rJS.Header.Set("Sec-Fetch-Mode", "cors")
+	rJS.AddCookie(appCookie)
+	respJS, err := rawClient.Do(rJS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gzBody, _ := io.ReadAll(respJS.Body)
+	respJS.Body.Close()
+	if respJS.StatusCode != 200 || respJS.Header.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected 200 gzip for /assets/app.js, got %d enc=%q", respJS.StatusCode, respJS.Header.Get("Content-Encoding"))
+	}
+	if cc := respJS.Header.Get("Cache-Control"); cc != "private, no-cache" {
+		t.Fatalf("expected private, no-cache on static JS with ETag, got %q", cc)
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(gzBody))
+	if err != nil {
+		t.Fatalf("invalid gzip payload: %v", err)
+	}
+	jsPlain, err := io.ReadAll(gr)
+	_ = gr.Close()
+	wantJS := strings.Repeat("export const codeupAuto = 'hello-world-bundle';\n", 1500)
+	if err != nil || string(jsPlain) != wantJS || len(gzBody) >= len(wantJS)/4 {
+		t.Fatalf("unexpected JS payload/ratio: err=%v plainLen=%d gzLen=%d", err, len(jsPlain), len(gzBody))
+	}
+
+	rJS304, _ := http.NewRequest("GET", portalURL+"/assets/app.js", nil)
+	rJS304.Host = webSvc.Domain
+	rJS304.Header.Set("If-None-Match", respJS.Header.Get("ETag"))
+	rJS304.Header.Set("Sec-Fetch-Mode", "cors")
+	rJS304.AddCookie(appCookie)
+	respJS304, err := rawClient.Do(rJS304)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respJS304.Body.Close()
+	if respJS304.StatusCode != http.StatusNotModified || respJS304.Header.Get("Cache-Control") != "private, no-cache" {
+		t.Fatalf("expected 304 private, no-cache on authed revalidation, got %d cc=%q", respJS304.StatusCode, respJS304.Header.Get("Cache-Control"))
+	}
+
+	rJSUnauth, _ := http.NewRequest("GET", portalURL+"/assets/app.js", nil)
+	rJSUnauth.Host = webSvc.Domain
+	rJSUnauth.Header.Set("If-None-Match", respJS.Header.Get("ETag"))
+	rJSUnauth.Header.Set("Sec-Fetch-Mode", "cors")
+	respJSUnauth, err := rawClient.Do(rJSUnauth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respJSUnauth.Body.Close()
+	if respJSUnauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated conditional JS request, got %d", respJSUnauth.StatusCode)
 	}
 
 	// 4f. Streaming SSE stays open and is IMMEDIATELY canceled when service is stopped!

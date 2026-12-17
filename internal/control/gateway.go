@@ -181,10 +181,10 @@ func (s *Server) Entries(next http.Handler) http.Handler {
 			s.mu.Unlock()
 			if shuttingDown || t == nil || !t.Healthy() {
 				w.WriteHeader(http.StatusServiceUnavailable)
-				_, _ = w.Write([]byte(`{"status":"starting","app":"LinkPort","version":"3.1"}`))
+				_, _ = w.Write([]byte(`{"status":"starting","app":"LinkPort","version":"3.1.1"}`))
 				return
 			}
-			_, _ = w.Write([]byte(`{"status":"ok","app":"LinkPort","version":"3.1"}`))
+			_, _ = w.Write([]byte(`{"status":"ok","app":"LinkPort","version":"3.1.1"}`))
 			return
 		}
 

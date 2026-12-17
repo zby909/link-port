@@ -209,7 +209,7 @@ func TestEdgeHeaderSecurity(t *testing.T) {
 		req.Host = host
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"version":"3.1"`) {
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"version":"3.1.1"`) {
 			t.Fatalf("healthz for host %q failed: %d %s", host, rec.Code, rec.Body.String())
 		}
 	}

@@ -78,7 +78,7 @@ func main() {
 		<-expireDone
 	}()
 
-	log.Printf("LinkPort 3.1 listening on :%s", port)
+	log.Printf("LinkPort 3.1.1 listening on :%s", port)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		stop()
 		<-shutdownDone

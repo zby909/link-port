@@ -367,7 +367,7 @@ func (t *winTray) buildNID(s desktop.Summary) notifyIconDataW {
 	}
 	tip := s.Tooltip
 	if tip == "" {
-		tip = "LinkPort 3.1"
+		tip = "LinkPort 3.1.1"
 	}
 	utf16, _ := windows.UTF16FromString(tip)
 	if len(utf16) > len(nid.szTip) {
@@ -447,7 +447,7 @@ func (t *winTray) showContextMenu() {
 		autoOn, _ = t.autostart.Enabled()
 	}
 
-	appendMenuItem(menu, mfString|mfGrayed, 0, "LinkPort 3.1 · "+s.Headline)
+	appendMenuItem(menu, mfString|mfGrayed, 0, "LinkPort 3.1.1 · "+s.Headline)
 	appendMenuItem(menu, mfSeparator, 0, "")
 	appendMenuItem(menu, mfString, cmdOpen, "打开控制台")
 	appendMenuItem(menu, mfString, cmdReconnect, "立即重连全部")

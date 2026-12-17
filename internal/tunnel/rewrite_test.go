@@ -1,8 +1,11 @@
 package tunnel
 
 import (
+	"compress/gzip"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -133,5 +136,126 @@ func TestRewriteHelpers(t *testing.T) {
 	}
 	if _, ok := stripETagTag(`W/"63d-1a281b6707a"`); ok {
 		t.Fatal("untagged ETag should not report tagged=true")
+	}
+}
+
+func TestAcceptsGzipAndCachePolicy(t *testing.T) {
+	if !acceptsGzip([]string{"deflate, gzip, br"}) || !acceptsGzip([]string{"br;q=1.0, gzip;q=0.5"}) {
+		t.Fatal("expected gzip to be accepted")
+	}
+	if acceptsGzip(nil) || acceptsGzip([]string{"br, deflate"}) || acceptsGzip([]string{"gzip;q=0"}) || acceptsGzip([]string{"gzip;q=0.0"}) {
+		t.Fatal("expected gzip to be rejected")
+	}
+
+	makeResp := func(method, path string, code int, ct, etag, cc string) *http.Response {
+		req := httptest.NewRequest(method, "https://lp-u-app.example.test"+path, nil)
+		h := http.Header{}
+		if ct != "" {
+			h.Set("Content-Type", ct)
+		}
+		if etag != "" {
+			h.Set("ETag", etag)
+		}
+		if cc != "" {
+			h.Set("Cache-Control", cc)
+		}
+		return &http.Response{Request: req, StatusCode: code, Header: h}
+	}
+
+	if !canPrivateRevalidate(makeResp("GET", "/assets/index.js", 200, "text/javascript; charset=utf-8", `W/"1"`, "public, max-age=0"), false) {
+		t.Fatal("expected JS asset with ETag to allow private, no-cache")
+	}
+	if !canPrivateRevalidate(makeResp("GET", "/assets/index.css", 304, "", `W/"1"`, ""), false) {
+		t.Fatal("expected 304 CSS without Content-Type to allow private, no-cache")
+	}
+	if canPrivateRevalidate(makeResp("GET", "/assets/index.js", 200, "text/javascript", "", ""), false) {
+		t.Fatal("asset without ETag/Last-Modified must stay no-store")
+	}
+	if canPrivateRevalidate(makeResp("GET", "/assets/index.js", 200, "text/javascript", `W/"1"`, "no-store"), true) {
+		t.Fatal("upstream no-store must be respected")
+	}
+	if canPrivateRevalidate(makeResp("GET", "/", 200, "text/html", `W/"1"`, ""), false) {
+		t.Fatal("HTML document must stay no-store")
+	}
+	if canPrivateRevalidate(makeResp("GET", "/api/data", 200, "application/json", `"1"`, ""), false) {
+		t.Fatal("JSON API must stay no-store")
+	}
+	if canPrivateRevalidate(makeResp("GET", "/assets/fake.js", 200, "", `"1"`, ""), false) {
+		t.Fatal("200 response without Content-Type must not trust extension")
+	}
+}
+
+func TestWrapGzipHandler(t *testing.T) {
+	bigJS := strings.Repeat("export function helloWorld(name){return 'hello '+name;}\n", 1200)
+	bigJSON := `{"items":[` + strings.TrimSuffix(strings.Repeat(`{"id":1,"name":"codeup-auto"},`, 200), ",") + `]}`
+	handler := wrapGzipHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app.js":
+			w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+			w.Header().Set("Content-Length", strconv.Itoa(len(bigJS)))
+			w.Header().Set("ETag", `"js-1"`)
+			_, _ = io.WriteString(w, bigJS)
+		case "/tiny.js":
+			w.Header().Set("Content-Type", "text/javascript")
+			w.Header().Set("Content-Length", "12")
+			_, _ = io.WriteString(w, "console.log()")
+		case "/data.json":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", strconv.Itoa(len(bigJSON)))
+			_, _ = io.WriteString(w, bigJSON)
+		case "/stream.json":
+			w.Header().Set("Content-Type", "application/json")
+			// Chunked (no Content-Length) must NOT be gzipped so streaming flushes immediately.
+			_, _ = io.WriteString(w, bigJSON)
+		case "/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, strings.Repeat("data: tick\n\n", 200))
+		}
+	}))
+
+	// 1. Large JS is gzipped strongly and strong ETag is weakened.
+	req := httptest.NewRequest("GET", "http://127.0.0.1/app.js", nil)
+	req.Header.Set("Accept-Encoding", "gzip, deflate, br")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected gzip on /app.js, got %q", rec.Header().Get("Content-Encoding"))
+	}
+	if rec.Header().Get("ETag") != `W/"js-1"` {
+		t.Fatalf("expected weakened ETag, got %q", rec.Header().Get("ETag"))
+	}
+	if !strings.Contains(strings.ToLower(rec.Header().Get("Vary")), "accept-encoding") {
+		t.Fatalf("expected Vary: Accept-Encoding, got %q", rec.Header().Get("Vary"))
+	}
+	if rec.Body.Len() >= len(bigJS)/4 {
+		t.Fatalf("expected strong gzip compression: raw=%d gz=%d", len(bigJS), rec.Body.Len())
+	}
+	gr, err := gzip.NewReader(rec.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := io.ReadAll(gr)
+	_ = gr.Close()
+	if err != nil || string(plain) != bigJS {
+		t.Fatalf("gzip roundtrip mismatch: err=%v len=%d", err, len(plain))
+	}
+
+	// 2. Known-length large JSON is gzipped; tiny JS, chunked JSON, and SSE are skipped.
+	reqJSON := httptest.NewRequest("GET", "http://127.0.0.1/data.json", nil)
+	reqJSON.Header.Set("Accept-Encoding", "gzip")
+	recJSON := httptest.NewRecorder()
+	handler.ServeHTTP(recJSON, reqJSON)
+	if recJSON.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected gzip on /data.json, got %q", recJSON.Header().Get("Content-Encoding"))
+	}
+
+	for _, p := range []string{"/tiny.js", "/stream.json", "/events"} {
+		r := httptest.NewRequest("GET", "http://127.0.0.1"+p, nil)
+		r.Header.Set("Accept-Encoding", "gzip")
+		rc := httptest.NewRecorder()
+		handler.ServeHTTP(rc, r)
+		if ce := rc.Header().Get("Content-Encoding"); ce != "" {
+			t.Fatalf("expected %s to bypass gzip, got Content-Encoding=%q", p, ce)
+		}
 	}
 }

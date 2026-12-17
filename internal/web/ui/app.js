@@ -31,7 +31,7 @@ const dialog = $("dialog");
 if (desktop) {
   document.querySelector(".mode").textContent = "桌面端 · 后台托盘客户端";
   $("exit").hidden = false;
-  $("buildVersion").textContent = "LinkPort 3.1 桌面端";
+  $("buildVersion").textContent = "LinkPort 3.1.1 桌面端";
   $("authenticate").textContent = "登录桌面端 ↗";
   $("username").placeholder = "受邀成员邮箱";
   $("loginhelp").textContent =
@@ -460,7 +460,7 @@ function show(data, local) {
     ? "邀请有效期 24 小时。管理员强制下线后，桌面端不会自动重连该服务；撤销成员或设备会立即切断活跃 WebSocket/SSE 与 TCP 连接。"
     : desktop
       ? "提示：关闭本网页不会关闭隧道，LinkPort 会持续在任务栏托盘安静挂机；下次双击程序或点击右下角托盘图标即可重新打开本页。"
-      : "在公司电脑运行 LinkPort 3.1 桌面端启动 Web / TCP 隧道（支持任务栏托盘常驻与自动重连）。Web 独立域名可直接在手机浏览器打开（强制统一账号登录）。";
+      : "在公司电脑运行 LinkPort 3.1.1 桌面端启动 Web / TCP 隧道（支持任务栏托盘常驻与自动重连）。Web 独立域名可直接在手机浏览器打开（强制统一账号登录）。";
 
   renderDeskBar();
 

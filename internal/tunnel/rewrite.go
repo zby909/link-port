@@ -3,8 +3,11 @@ package tunnel
 import (
 	"bytes"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
+	"path"
+	"strconv"
 	"strings"
 
 	"golang.org/x/net/html"
@@ -272,16 +275,113 @@ func HasUnsupportedUpgrade(r *http.Request) bool {
 	return !IsWebSocketUpgrade(r)
 }
 
+// acceptsGzip reports whether any Accept-Encoding header permits gzip (q > 0).
+func acceptsGzip(values []string) bool {
+	for _, line := range values {
+		for _, part := range strings.Split(line, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			enc, params, hasParams := strings.Cut(part, ";")
+			if !strings.EqualFold(strings.TrimSpace(enc), "gzip") {
+				continue
+			}
+			if !hasParams {
+				return true
+			}
+			q := 1.0
+			valid := true
+			for _, kv := range strings.Split(params, ";") {
+				k, v, ok := strings.Cut(strings.TrimSpace(kv), "=")
+				if !ok || !strings.EqualFold(strings.TrimSpace(k), "q") {
+					continue
+				}
+				parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+				if err != nil {
+					valid = false
+					break
+				}
+				q = parsed
+			}
+			if valid && q > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // forcePrivateNoStore ensures authenticated private subdomain responses are never
 // cached by shared CDNs/proxies (e.g. Cloudflare) and cannot clear unrelated state.
 func forcePrivateNoStore(h http.Header) {
-	h.Set("Cache-Control", "private, no-store")
+	setPrivateCacheControl(h, "private, no-store")
+}
+
+func setPrivateCacheControl(h http.Header, value string) {
+	h.Set("Cache-Control", value)
 	h.Del("Pragma")
 	h.Del("Expires")
 	h.Del("Surrogate-Control")
 	h.Del("CDN-Cache-Control")
 	h.Del("Cloudflare-CDN-Cache-Control")
 	h.Del("Clear-Site-Data")
+}
+
+// canPrivateRevalidate reports whether an authenticated static asset response
+// may use "private, no-cache" instead of "private, no-store". Shared CDNs remain
+// forbidden from caching it, and browsers must still revalidate through LinkPort's
+// auth check on every load so logged-out/revoked users receive 401 instead of 304.
+func canPrivateRevalidate(res *http.Response, upstreamNoStore bool) bool {
+	if res == nil || res.Request == nil || upstreamNoStore {
+		return false
+	}
+	if res.Request.Method != http.MethodGet && res.Request.Method != http.MethodHead {
+		return false
+	}
+	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusNotModified {
+		return false
+	}
+	if len(res.Header.Values("Set-Cookie")) > 0 {
+		return false
+	}
+	if strings.TrimSpace(res.Header.Get("ETag")) == "" && strings.TrimSpace(res.Header.Get("Last-Modified")) == "" {
+		return false
+	}
+	ct := strings.TrimSpace(res.Header.Get("Content-Type"))
+	if ct != "" {
+		mt, _, err := mime.ParseMediaType(ct)
+		if err != nil {
+			return false
+		}
+		return isStaticAssetMediaType(mt)
+	}
+	// Some servers omit Content-Type on 304 Not Modified responses.
+	if res.StatusCode == http.StatusNotModified {
+		return isStaticAssetExt(path.Ext(res.Request.URL.Path))
+	}
+	return false
+}
+
+func isStaticAssetMediaType(mt string) bool {
+	mt = strings.ToLower(strings.TrimSpace(mt))
+	switch mt {
+	case "text/javascript", "application/javascript", "application/x-javascript",
+		"text/css", "application/wasm",
+		"application/font-woff", "application/font-woff2":
+		return true
+	}
+	return strings.HasPrefix(mt, "font/") || strings.HasPrefix(mt, "image/")
+}
+
+func isStaticAssetExt(ext string) bool {
+	switch strings.ToLower(ext) {
+	case ".js", ".mjs", ".cjs", ".css", ".wasm",
+		".woff", ".woff2", ".ttf", ".otf",
+		".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".ico":
+		return true
+	}
+	return false
 }
 
 // sanitizeSubdomainSetCookies prevents an upstream app from overwriting reserved
