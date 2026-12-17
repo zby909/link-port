@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"runtime"
 
+	"linkport/internal/contract"
 	"linkport/internal/desktop"
 )
 
@@ -31,7 +32,7 @@ func requestTrayOpenConsole()           {}
 func showFatalError(title, msg string)  { fmt.Printf("%s: %s\n", title, msg) }
 
 func runPlatform(ctx context.Context, _ context.CancelFunc, app *desktop.App, host string, _ desktop.AutostartController, openInitial bool) error {
-	fmt.Printf("LinkPort 3.1.1 桌面端已启动（本机监听 http://%s ，按 Ctrl+C 或在网页点击退出）。\n", host)
+	fmt.Printf("LinkPort %s 桌面端已启动（本机监听 http://%s ，按 Ctrl+C 或在网页点击退出）。\n", contract.Version, host)
 	if openInitial {
 		url := app.LaunchURL(host)
 		var browser *exec.Cmd

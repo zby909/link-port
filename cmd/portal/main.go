@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"linkport/internal/contract"
 	"linkport/internal/control"
 	"linkport/internal/web"
 )
@@ -78,7 +79,7 @@ func main() {
 		<-expireDone
 	}()
 
-	log.Printf("LinkPort 3.1.1 listening on :%s", port)
+	log.Printf("LinkPort %s listening on :%s", contract.Version, port)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		stop()
 		<-shutdownDone

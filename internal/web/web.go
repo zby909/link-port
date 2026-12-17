@@ -4,6 +4,8 @@ import (
 	"embed"
 	"io/fs"
 	"net/http"
+
+	"linkport/internal/contract"
 )
 
 //go:embed ui/*
@@ -15,7 +17,7 @@ func Handler(api http.Handler) http.Handler {
 	mux.Handle("POST /api/", api)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"ok","app":"LinkPort","version":"3.1.1"}`))
+		_, _ = w.Write([]byte(`{"status":"ok","app":"LinkPort","version":"` + contract.Version + `"}`))
 	})
 	mux.Handle("GET /", http.FileServerFS(root))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -35,7 +35,7 @@ jobs:
           # when TestEndToEndFRPHTTPAndTCP cancels a live SSE stream mid-read; run that
           # single full-frps E2E test without -race right after so all behavior is verified.
           if ! {
-            go test -race -count=1 ./cmd/... ./internal/contract ./internal/credential ./internal/desktop ./internal/tunnel &&
+            go test -race -count=1 ./cmd/... ./internal/contract ./internal/credential ./internal/desktop ./internal/tunnel ./internal/web &&
             go test -race -count=1 -skip '^TestEndToEndFRPHTTPAndTCP$' ./internal/control &&
             go test -count=1 -run '^TestEndToEndFRPHTTPAndTCP$' ./internal/control
           } 2>&1 | tee /tmp/go-test.log; then

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -209,7 +210,7 @@ func TestEdgeHeaderSecurity(t *testing.T) {
 		req.Host = host
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"version":"3.1.1"`) {
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"version":"`+contract.Version+`"`) {
 			t.Fatalf("healthz for host %q failed: %d %s", host, rec.Code, rec.Body.String())
 		}
 	}
@@ -395,5 +396,92 @@ func TestDeviceAuthElevateIdempotentClaimAndStopReasons(t *testing.T) {
 	call("alice-dev", "device/auth", contract.Input{DeviceID: devOut.DeviceID, DeviceToken: devOut.DeviceToken}, 401, &errBody)
 	if errBody["code"] != contract.CodeDeviceRevoked {
 		t.Fatalf("expected DEVICE_REVOKED, got %+v", errBody)
+	}
+}
+
+func TestDownloadManifestEndpoint(t *testing.T) {
+	const adminKey = "admin-key-manifest-test-123456"
+	file := filepath.Join(t.TempDir(), "state.json")
+	s, err := New(file, digest(adminKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Configure("https://portal.example.test", "example.test", "lp-", "", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	dlDir := t.TempDir()
+	winBytes := []byte("fake-windows-zip-payload-v320")
+	linBytes := []byte("fake-linux-zip-payload-v320")
+	if err := os.WriteFile(filepath.Join(dlDir, "LinkPort-windows-amd64.zip"), winBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dlDir, "LinkPort-linux-amd64.zip"), linBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LINKPORT_DOWNLOADS", dlDir)
+
+	h := s.Entries(http.NotFoundHandler())
+
+	// Unauthenticated request to manifest.json must return 401.
+	reqUnauth := httptest.NewRequest("GET", "https://portal.example.test/downloads/manifest.json", nil)
+	recUnauth := httptest.NewRecorder()
+	h.ServeHTTP(recUnauth, reqUnauth)
+	if recUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated manifest.json, got %d", recUnauth.Code)
+	}
+
+	// Authenticate as admin and fetch manifest.json.
+	payload, _ := json.Marshal(contract.Input{Name: "admin", Password: adminKey})
+	loginReq := httptest.NewRequest("POST", "https://portal.example.test/api/login", bytes.NewReader(payload))
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginReq.Header.Set("X-LinkPort", "1")
+	loginRec := httptest.NewRecorder()
+	s.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != 200 || len(loginRec.Result().Cookies()) == 0 {
+		t.Fatalf("admin login failed: %d", loginRec.Code)
+	}
+	authCookie := loginRec.Result().Cookies()[0]
+
+	reqMan := httptest.NewRequest("GET", "https://portal.example.test/downloads/manifest.json", nil)
+	reqMan.AddCookie(authCookie)
+	recMan := httptest.NewRecorder()
+	h.ServeHTTP(recMan, reqMan)
+	if recMan.Code != http.StatusOK {
+		t.Fatalf("expected 200 for manifest.json, got %d %s", recMan.Code, recMan.Body.String())
+	}
+	var m contract.UpdateManifest
+	if err := json.Unmarshal(recMan.Body.Bytes(), &m); err != nil {
+		t.Fatalf("decode manifest: %v", err)
+	}
+	if m.Version != contract.Version {
+		t.Fatalf("manifest version = %q, want %q", m.Version, contract.Version)
+	}
+	winAsset, ok := m.Assets["windows-amd64"]
+	if !ok || winAsset.File != "LinkPort-windows-amd64.zip" || winAsset.Binary != "LinkPort-windows-amd64.exe" || winAsset.Size != int64(len(winBytes)) || winAsset.SHA256 != digest(string(winBytes)) {
+		t.Fatalf("unexpected windows asset: %+v", winAsset)
+	}
+	linAsset, ok := m.Assets["linux-amd64"]
+	if !ok || linAsset.File != "LinkPort-linux-amd64.zip" || linAsset.Binary != "LinkPort-linux-amd64" || linAsset.Size != int64(len(linBytes)) || linAsset.SHA256 != digest(string(linBytes)) {
+		t.Fatalf("unexpected linux asset: %+v", linAsset)
+	}
+	if _, exists := m.Assets["darwin-arm64"]; exists {
+		t.Fatalf("missing darwin asset should be omitted from manifest")
+	}
+
+	// HEAD manifest.json succeeds; unknown download path returns 404.
+	reqHead := httptest.NewRequest("HEAD", "https://portal.example.test/downloads/manifest.json", nil)
+	reqHead.AddCookie(authCookie)
+	recHead := httptest.NewRecorder()
+	h.ServeHTTP(recHead, reqHead)
+	if recHead.Code != http.StatusOK {
+		t.Fatalf("expected 200 for HEAD manifest.json, got %d", recHead.Code)
+	}
+	reqBad := httptest.NewRequest("GET", "https://portal.example.test/downloads/../../etc/passwd", nil)
+	reqBad.AddCookie(authCookie)
+	recBad := httptest.NewRecorder()
+	h.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown download path, got %d", recBad.Code)
 	}
 }

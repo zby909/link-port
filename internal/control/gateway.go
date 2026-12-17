@@ -2,14 +2,19 @@ package control
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"html"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"linkport/internal/contract"
@@ -181,10 +186,10 @@ func (s *Server) Entries(next http.Handler) http.Handler {
 			s.mu.Unlock()
 			if shuttingDown || t == nil || !t.Healthy() {
 				w.WriteHeader(http.StatusServiceUnavailable)
-				_, _ = w.Write([]byte(`{"status":"starting","app":"LinkPort","version":"3.1.1"}`))
+				_, _ = w.Write([]byte(`{"status":"starting","app":"LinkPort","version":"` + contract.Version + `"}`))
 				return
 			}
-			_, _ = w.Write([]byte(`{"status":"ok","app":"LinkPort","version":"3.1.1"}`))
+			_, _ = w.Write([]byte(`{"status":"ok","app":"LinkPort","version":"` + contract.Version + `"}`))
 			return
 		}
 
@@ -485,6 +490,27 @@ func (s *Server) serveSubdomain(w http.ResponseWriter, r *http.Request, domain s
 	})
 }
 
+var knownDownloadAssets = []struct {
+	platform string
+	file     string
+	binary   string
+}{
+	{platform: "windows-amd64", file: "LinkPort-windows-amd64.zip", binary: "LinkPort-windows-amd64.exe"},
+	{platform: "linux-amd64", file: "LinkPort-linux-amd64.zip", binary: "LinkPort-linux-amd64"},
+	{platform: "darwin-arm64", file: "LinkPort-darwin-arm64.zip", binary: "LinkPort-darwin-arm64"},
+}
+
+type cachedAssetDigest struct {
+	size    int64
+	modTime int64
+	sha256  string
+}
+
+var (
+	assetDigestMu    sync.Mutex
+	assetDigestCache = map[string]cachedAssetDigest{}
+)
+
 func (s *Server) serveDownloads(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -493,11 +519,19 @@ func (s *Server) serveDownloads(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	filename := strings.TrimPrefix(r.URL.Path, "/downloads/")
-	switch filename {
-	case "LinkPort-windows-amd64.zip", "LinkPort-linux-amd64.zip", "LinkPort-darwin-arm64.zip":
-	default:
-		http.NotFound(w, r)
-		return
+	isManifest := filename == "manifest.json"
+	if !isManifest {
+		allowed := false
+		for _, a := range knownDownloadAssets {
+			if a.file == filename {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			http.NotFound(w, r)
+			return
+		}
 	}
 	cookie, err := r.Cookie(cookieName)
 	if err != nil {
@@ -519,6 +553,37 @@ func (s *Server) serveDownloads(w http.ResponseWriter, r *http.Request) {
 	if base == "" {
 		base = "/downloads"
 	}
+	if isManifest {
+		manifest := contract.UpdateManifest{
+			Version: contract.Version,
+			Assets:  map[string]contract.UpdateAsset{},
+		}
+		for _, a := range knownDownloadAssets {
+			fullPath := filepath.Join(base, a.file)
+			sum, size, err := fileSHA256Cached(fullPath)
+			if err != nil {
+				continue
+			}
+			manifest.Assets[a.platform] = contract.UpdateAsset{
+				File:   a.file,
+				Binary: a.binary,
+				SHA256: sum,
+				Size:   size,
+			}
+		}
+		body, err := json.Marshal(manifest)
+		if err != nil {
+			http.Error(w, "failed to encode manifest", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		_, _ = w.Write(body)
+		return
+	}
 	fullPath := filepath.Join(base, filename)
 	if _, err := os.Stat(fullPath); err != nil {
 		http.NotFound(w, r)
@@ -527,6 +592,38 @@ func (s *Server) serveDownloads(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", "attachment; filename="+filename)
 	w.Header().Set("Content-Type", "application/zip")
 	http.ServeFile(w, r, fullPath)
+}
+
+func fileSHA256Cached(fullPath string) (string, int64, error) {
+	info, err := os.Stat(fullPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", 0, os.ErrNotExist
+	}
+	size := info.Size()
+	modTime := info.ModTime().UnixNano()
+
+	assetDigestMu.Lock()
+	if cached, ok := assetDigestCache[fullPath]; ok && cached.size == size && cached.modTime == modTime {
+		assetDigestMu.Unlock()
+		return cached.sha256, size, nil
+	}
+	assetDigestMu.Unlock()
+
+	f, err := os.Open(fullPath)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", 0, err
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+
+	assetDigestMu.Lock()
+	assetDigestCache[fullPath] = cachedAssetDigest{size: size, modTime: modTime, sha256: sum}
+	assetDigestMu.Unlock()
+	return sum, size, nil
 }
 
 func writeNoticePage(w http.ResponseWriter, code int, title, body, backURL string) {

@@ -45,9 +45,11 @@ type Summary struct {
 	Paused        bool      `json:"paused"`
 	OnlinePubs    int       `json:"onlinePubs"`
 	TotalPubs     int       `json:"totalPubs"`
-	OnlineVis     int       `json:"onlineVisitors"`
-	DeviceBound   bool      `json:"deviceBound"`
-	NeedsLogin    bool      `json:"needsLogin"`
+	OnlineVis       int       `json:"onlineVisitors"`
+	DeviceBound     bool      `json:"deviceBound"`
+	NeedsLogin      bool      `json:"needsLogin"`
+	UpdateAvailable string    `json:"updateAvailable,omitempty"`
+	Updating        bool      `json:"updating,omitempty"`
 }
 
 // AutostartController abstracts OS login-startup registration (HKCU Run on Windows).
@@ -185,6 +187,11 @@ type App struct {
 	lastError         string
 	shuttingDown      bool
 	wgWaiting         bool
+	bgCtx             context.Context
+	update            UpdateStatus
+	pendingUpdate     *PendingUpdate
+	exePathFn         func() (string, error)
+	platformKey       string
 
 	interactiveClient *http.Client
 	deviceClient      *http.Client
@@ -199,8 +206,9 @@ type App struct {
 	tickets      map[string]launchTicket
 	deskSessions map[string]deskSession
 
-	reconcileCh chan struct{}
-	stopBg      context.CancelFunc
+	reconcileCh   chan struct{}
+	updateCheckCh chan struct{}
+	stopBg        context.CancelFunc
 	bgDone      chan struct{}
 	wg          sync.WaitGroup
 }
@@ -273,8 +281,10 @@ func NewApp(opts Options) *App {
 		tickets:           map[string]launchTicket{},
 		deskSessions:      map[string]deskSession{},
 		reconcileCh:       make(chan struct{}, 1),
+		updateCheckCh:     make(chan struct{}, 1),
 		bgDone:            make(chan struct{}),
 	}
+	a.update = a.defaultUpdateStatus()
 
 	// Load DPAPI-protected device identity bound to this exact PortalOrigin.
 	if dev, err := store.Load(); err == nil {
@@ -317,12 +327,17 @@ func (a *App) Start(ctx context.Context) {
 		return
 	}
 	a.stopBg = cancel
+	a.bgCtx = bgCtx
 	hasDev := a.hasDevice
 	if !a.wgWaiting {
-		a.wg.Add(1)
+		a.wg.Add(2)
 		go func() {
 			defer a.wg.Done()
 			a.supervisorLoop(bgCtx)
+		}()
+		go func() {
+			defer a.wg.Done()
+			a.updateCheckLoop(bgCtx)
 		}()
 	}
 	a.mu.Unlock()
@@ -423,32 +438,42 @@ func (a *App) summaryLocked() Summary {
 		OnlineVis:     onlineVis,
 		DeviceBound:   a.hasDevice,
 		NeedsLogin:    a.needsLogin,
+		Updating:      a.update.State == "downloading" || a.update.State == "restarting",
 	}
+	if a.update.Available {
+		s.UpdateAvailable = a.update.LatestVersion
+	}
+	ver := "LinkPort " + contract.Version
 	switch {
 	case a.needsLogin:
 		s.Color = TrayRed
 		s.Headline = "需要重新登录"
-		s.Tooltip = "LinkPort 3.1.1 · 授权失效，请重新登录"
+		s.Tooltip = ver + " · 授权失效，请重新登录"
 	case !authed && !a.hasDevice:
 		s.Color = TrayGray
 		s.Headline = "未登录"
-		s.Tooltip = "LinkPort 3.1.1 · 未登录（点击打开控制台）"
+		s.Tooltip = ver + " · 未登录（点击打开控制台）"
 	case a.paused:
 		s.Color = TrayGray
 		s.Headline = "已暂停全部隧道"
-		s.Tooltip = "LinkPort 3.1.1 · 已暂停"
+		s.Tooltip = ver + " · 已暂停"
 	case degraded || (!authed && a.hasDevice):
 		s.Color = TrayYellow
 		s.Headline = fmt.Sprintf("连接/恢复中（%d 在线）", onlinePubs+onlineVis)
-		s.Tooltip = fmt.Sprintf("LinkPort 3.1.1 · 重连中（%d 项在线）", onlinePubs+onlineVis)
+		s.Tooltip = fmt.Sprintf("%s · 重连中（%d 项在线）", ver, onlinePubs+onlineVis)
 	case onlinePubs+onlineVis > 0:
 		s.Color = TrayGreen
 		s.Headline = fmt.Sprintf("%d 项发布在线 · %d 项 TCP 映射", onlinePubs, onlineVis)
-		s.Tooltip = fmt.Sprintf("LinkPort 3.1.1 · %d 发布 / %d TCP 在线", onlinePubs, onlineVis)
+		s.Tooltip = fmt.Sprintf("%s · %d 发布 / %d TCP 在线", ver, onlinePubs, onlineVis)
 	default:
 		s.Color = TrayGreen
 		s.Headline = "已连接控制台 · 待机中"
-		s.Tooltip = "LinkPort 3.1.1 · 已连接（暂无活跃隧道）"
+		s.Tooltip = ver + " · 已连接（暂无活跃隧道）"
+	}
+	if s.UpdateAvailable != "" && !s.Updating {
+		s.Tooltip += " · 有新版 " + s.UpdateAvailable
+	} else if s.Updating {
+		s.Tooltip += " · 正在更新"
 	}
 	return s
 }
@@ -920,6 +945,9 @@ func (a *App) Logout(ctx context.Context) {
 	a.user = ""
 	a.needsLogin = false
 	a.lastError = ""
+	if a.update.State != "downloading" && a.update.State != "restarting" {
+		a.update = a.defaultUpdateStatus()
+	}
 	a.interactiveClient = newHTTPClient()
 	a.deviceClient = newHTTPClient()
 	clear(a.pubNotes)
@@ -2151,6 +2179,7 @@ func (a *App) handleLogin(ctx context.Context, in contract.Input) ([]byte, int) 
 	a.logger.Logf("账号 %s 登录成功（设备持久化=%v）", accountName, devBound)
 	a.notifySummary()
 	a.TriggerReconcile()
+	a.triggerUpdateCheck()
 	return data, 200
 }
 
@@ -2241,6 +2270,20 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	case "local":
 		data = a.buildLocalSnapshot()
+		code = 200
+
+	case "update/check":
+		st := a.CheckUpdate(r.Context(), true)
+		data, _ = json.Marshal(st)
+		code = 200
+
+	case "update/install":
+		st, err := a.StartUpdate(true)
+		if err != nil {
+			data, code = rejected(err.Error())
+			break
+		}
+		data, _ = json.Marshal(st)
 		code = 200
 
 	case "prefs":
@@ -2511,6 +2554,8 @@ func (a *App) buildLocalSnapshot() []byte {
 	slices.Sort(approvedPubIDs)
 
 	snap := map[string]any{
+		"version":            contract.Version,
+		"update":             a.update,
 		"portal":             a.portal,
 		"authenticated":      a.hasInteractive || a.hasDeviceSess,
 		"user":               a.user,

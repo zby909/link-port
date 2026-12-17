@@ -24,14 +24,15 @@ let status = null,
   reloadQueued = false,
   editingService = null,
   connectingService = null,
-  pendingReauthAction = null;
+  pendingReauthAction = null,
+  updatePollTimer = null;
 
 const dialog = $("dialog");
 
 if (desktop) {
   document.querySelector(".mode").textContent = "桌面端 · 后台托盘客户端";
   $("exit").hidden = false;
-  $("buildVersion").textContent = "LinkPort 3.1.1 桌面端";
+  $("buildVersion").textContent = "LinkPort 3.2.0 桌面端";
   $("authenticate").textContent = "登录桌面端 ↗";
   $("username").placeholder = "受邀成员邮箱";
   $("loginhelp").textContent =
@@ -74,7 +75,14 @@ async function api(path, body = {}) {
     desktop ? { "X-Desk": deskSecret } : {},
   );
   if (!response.ok) {
-    if (response.status === 401 && path !== "login" && path !== "device/elevate" && path !== "local") {
+    if (
+      response.status === 401 &&
+      path !== "login" &&
+      path !== "device/elevate" &&
+      path !== "local" &&
+      path !== "update/check" &&
+      path !== "update/install"
+    ) {
       signedOut();
     }
     throw Object.assign(new Error(data.error || "请求失败"), {
@@ -249,6 +257,100 @@ $("launchOnStartup").onchange = async () => {
   }
 };
 
+function showRestartingNotice(version) {
+  clearInterval(timer);
+  clearInterval(updatePollTimer);
+  updatePollTimer = null;
+  document.body.textContent =
+    "正在安装 LinkPort " +
+    (version || "新版") +
+    " 并自动重启，完成后将自动打开新窗口。你可以关闭此页面。";
+}
+
+function startUpdatePoll(version) {
+  if (updatePollTimer) return;
+  updatePollTimer = setInterval(async () => {
+    try {
+      const snap = await api("local");
+      localState = snap;
+      renderDeskBar();
+      const u = snap.update || {};
+      if (u.state === "restarting") {
+        showRestartingNotice(u.latestVersion || version);
+      } else if (u.state === "error") {
+        clearInterval(updatePollTimer);
+        updatePollTimer = null;
+        message(u.error || "更新失败，请重试");
+      } else if (u.state !== "downloading") {
+        clearInterval(updatePollTimer);
+        updatePollTimer = null;
+      }
+    } catch {
+      // During the final swap, the old local HTTP server exits cleanly.
+      showRestartingNotice(version);
+    }
+  }, 1000);
+}
+
+async function beginUpdateInstall(u) {
+  if (!u || !u.available) return;
+  if (!u.canSelfUpdate) {
+    if (u.downloadUrl) {
+      window.open(u.downloadUrl, "_blank", "noopener");
+    }
+    return;
+  }
+  const sizeText = u.size ? "，约 " + (u.size / (1024 * 1024)).toFixed(1) + " MB" : "";
+  if (
+    !confirm(
+      "发现新版本 " +
+        u.latestVersion +
+        "（当前 " +
+        u.currentVersion +
+        sizeText +
+        "）。\n\n是否立即下载、校验 SHA-256 并自动重启更新？更新期间隧道会短暂断开数秒，重启后自动恢复。",
+    )
+  ) {
+    return;
+  }
+  const st = await api("update/install");
+  localState.update = st;
+  renderDeskBar();
+  if (st.state === "restarting") {
+    showRestartingNotice(st.latestVersion || u.latestVersion);
+  } else {
+    message("已开始后台下载 LinkPort " + u.latestVersion + "...");
+    startUpdatePoll(u.latestVersion);
+  }
+}
+
+$("btnUpdate").onclick = async () => {
+  const cur = localState.update || {};
+  try {
+    if (cur.available && cur.state !== "downloading" && cur.state !== "restarting") {
+      await beginUpdateInstall(cur);
+      return;
+    }
+    $("btnUpdate").disabled = true;
+    $("btnUpdate").textContent = "检查中...";
+    const st = await api("update/check");
+    localState.update = st;
+    renderDeskBar();
+    if (st.available) {
+      await beginUpdateInstall(st);
+    } else if (st.state === "up_to_date") {
+      message("当前已是最新版本（" + st.currentVersion + "）");
+    } else if (st.state === "downloading" || st.state === "restarting") {
+      message("更新正在进行中...");
+    } else {
+      message(st.error || "检查更新失败");
+    }
+  } catch (e) {
+    renderDeskBar();
+    message(e.message);
+  }
+};
+
 function element(tag, text, cls) {
   const e = document.createElement(tag);
   e.textContent = text;
@@ -371,15 +473,46 @@ function renderDeskBar() {
   }
   $("deskBar").hidden = false;
   const s = localState.summary || {};
+  const u = localState.update || {};
+  if (localState.version) {
+    $("buildVersion").textContent = "LinkPort " + localState.version + " 桌面端";
+  }
   const infoParts = [];
   if (localState.trayMode) infoParts.push("任务栏托盘常驻中（关掉此网页不会中断隧道）");
   if (localState.deviceBound) infoParts.push("已绑定本机设备（支持断网/重启自动恢复）");
   if (s.headline) infoParts.push(s.headline);
+  if (u.available && u.latestVersion) infoParts.push("发现新版本 " + u.latestVersion);
   if (localState.lastError) infoParts.push("最近异常：" + localState.lastError);
   $("deskBarInfo").textContent = infoParts.join(" · ");
   $("btnPause").textContent = localState.paused ? "恢复自动挂机" : "暂停全部";
   $("autostartWrap").hidden = !localState.autostartSupported;
   $("launchOnStartup").checked = Boolean(localState.launchOnStartup);
+
+  const btnU = $("btnUpdate");
+  if (btnU) {
+    if (u.state === "downloading") {
+      btnU.className = "minor";
+      btnU.disabled = true;
+      btnU.textContent = "更新中 " + (u.progress || 0) + "%";
+      startUpdatePoll(u.latestVersion);
+    } else if (u.state === "restarting") {
+      btnU.className = "minor";
+      btnU.disabled = true;
+      btnU.textContent = "正在重启...";
+    } else if (u.state === "checking") {
+      btnU.className = "minor";
+      btnU.disabled = true;
+      btnU.textContent = "检查中...";
+    } else if (u.available && u.latestVersion) {
+      btnU.className = "primary";
+      btnU.disabled = false;
+      btnU.textContent = "更新至 " + u.latestVersion;
+    } else {
+      btnU.className = "minor";
+      btnU.disabled = false;
+      btnU.textContent = "检查更新";
+    }
+  }
 }
 
 function renderOfflineDesktopPanel(errMsg) {
@@ -460,7 +593,7 @@ function show(data, local) {
     ? "邀请有效期 24 小时。管理员强制下线后，桌面端不会自动重连该服务；撤销成员或设备会立即切断活跃 WebSocket/SSE 与 TCP 连接。"
     : desktop
       ? "提示：关闭本网页不会关闭隧道，LinkPort 会持续在任务栏托盘安静挂机；下次双击程序或点击右下角托盘图标即可重新打开本页。"
-      : "在公司电脑运行 LinkPort 3.1.1 桌面端启动 Web / TCP 隧道（支持任务栏托盘常驻与自动重连）。Web 独立域名可直接在手机浏览器打开（强制统一账号登录）。";
+      : "在公司电脑运行 LinkPort 桌面端启动 Web / TCP 隧道（支持任务栏托盘常驻、自动重连与一键更新）。Web 独立域名可直接在手机浏览器打开（强制统一账号登录）。";
 
   renderDeskBar();
 

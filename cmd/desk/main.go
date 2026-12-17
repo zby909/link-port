@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"runtime"
 	"strings"
@@ -52,6 +53,10 @@ func main() {
 		return
 	}
 	defer inst.Close()
+
+	if exe, exeErr := os.Executable(); exeErr == nil {
+		go desktop.CleanupStagedUpdates(exe)
+	}
 
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -104,4 +109,29 @@ func main() {
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	_ = srv.Shutdown(shutCtx)
 	shutCancel()
+
+	if pending := app.PendingUpdate(); pending != nil {
+		// Release the single-instance lock before launching the updated binary
+		// so the new process becomes the active instance immediately.
+		inst.Close()
+		if err := desktop.ApplyStagedUpdate(pending); err != nil {
+			showFatalError("LinkPort 更新失败", err.Error()+"\n\n你可以手动登录控制台重新下载新版。")
+			return
+		}
+		var args []string
+		if strings.TrimSpace(customPortal) != "" {
+			args = append(args, "-portal", normalizedPortal)
+		}
+		if !pending.OpenConsole {
+			args = append(args, "-minimized")
+		}
+		cmd := exec.Command(pending.Target, args...)
+		cmd.Stdin = nil
+		cmd.Stdout = nil
+		cmd.Stderr = nil
+		if err := cmd.Start(); err != nil {
+			desktop.RollbackStagedUpdate(pending)
+			showFatalError("LinkPort 更新失败", "已自动回滚到原版本，无法启动新版程序："+err.Error())
+		}
+	}
 }

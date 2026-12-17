@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 
+	"linkport/internal/contract"
 	"linkport/internal/desktop"
 )
 
@@ -91,16 +93,21 @@ const (
 	biRGB        = 0
 	dibRGBColors = 0
 
-	mbOK        = 0x00000000
-	mbIconError = 0x00000010
+	mbOK          = 0x00000000
+	mbYesNo       = 0x00000004
+	mbIconError   = 0x00000010
+	mbIconWarning = 0x00000030
+	mbIconInfo    = 0x00000040
+	idYes         = 6
 
-	cmdOpen      = 1001
-	cmdReconnect = 1002
-	cmdPause     = 1003
-	cmdAutostart = 1004
-	cmdOpenLogs  = 1005
-	cmdLogout    = 1006
-	cmdExit      = 1007
+	cmdOpen        = 1001
+	cmdReconnect   = 1002
+	cmdPause       = 1003
+	cmdAutostart   = 1004
+	cmdOpenLogs    = 1005
+	cmdCheckUpdate = 1006
+	cmdLogout      = 1007
+	cmdExit        = 1008
 )
 
 type winGUID struct {
@@ -192,6 +199,7 @@ type winTray struct {
 	summary       desktop.Summary
 	lastOpenClick time.Time
 	iconAdded     bool
+	updateBusy    atomic.Bool
 }
 
 var (
@@ -199,10 +207,15 @@ var (
 	activeTray   *winTray
 )
 
-func showFatalError(title, msg string) {
+func showMessageBox(title, msg string, flags uintptr) uintptr {
 	t, _ := windows.UTF16PtrFromString(title)
 	m, _ := windows.UTF16PtrFromString(msg)
-	_, _, _ = procMessageBoxW.Call(0, uintptr(unsafe.Pointer(m)), uintptr(unsafe.Pointer(t)), mbOK|mbIconError)
+	ret, _, _ := procMessageBoxW.Call(0, uintptr(unsafe.Pointer(m)), uintptr(unsafe.Pointer(t)), flags)
+	return ret
+}
+
+func showFatalError(title, msg string) {
+	showMessageBox(title, msg, mbOK|mbIconError)
 }
 
 func openShellTarget(target string) {
@@ -367,7 +380,7 @@ func (t *winTray) buildNID(s desktop.Summary) notifyIconDataW {
 	}
 	tip := s.Tooltip
 	if tip == "" {
-		tip = "LinkPort 3.1.1"
+		tip = "LinkPort " + contract.Version
 	}
 	utf16, _ := windows.UTF16FromString(tip)
 	if len(utf16) > len(nid.szTip) {
@@ -447,7 +460,7 @@ func (t *winTray) showContextMenu() {
 		autoOn, _ = t.autostart.Enabled()
 	}
 
-	appendMenuItem(menu, mfString|mfGrayed, 0, "LinkPort 3.1.1 · "+s.Headline)
+	appendMenuItem(menu, mfString|mfGrayed, 0, "LinkPort "+contract.Version+" · "+s.Headline)
 	appendMenuItem(menu, mfSeparator, 0, "")
 	appendMenuItem(menu, mfString, cmdOpen, "打开控制台")
 	appendMenuItem(menu, mfString, cmdReconnect, "立即重连全部")
@@ -462,6 +475,13 @@ func (t *winTray) showContextMenu() {
 		autoFlags |= mfChecked
 	}
 	appendMenuItem(menu, autoFlags, cmdAutostart, "开机自动启动")
+	if s.Updating {
+		appendMenuItem(menu, mfString|mfGrayed, 0, "正在下载并更新...")
+	} else if s.UpdateAvailable != "" {
+		appendMenuItem(menu, mfString, cmdCheckUpdate, "发现新版本 "+s.UpdateAvailable+"（点击更新）")
+	} else {
+		appendMenuItem(menu, mfString, cmdCheckUpdate, "检查更新")
+	}
 	if t.app.LogDir() != "" {
 		appendMenuItem(menu, mfString, cmdOpenLogs, "打开日志目录")
 	}
@@ -506,10 +526,52 @@ func (t *winTray) showContextMenu() {
 		if dir := t.app.LogDir(); dir != "" {
 			go openShellTarget(dir)
 		}
+	case cmdCheckUpdate:
+		go t.handleCheckUpdate()
 	case cmdLogout:
 		go t.app.Logout(context.Background())
 	case cmdExit:
 		_, _, _ = procPostQuitMessage.Call(0)
+	}
+}
+
+func (t *winTray) handleCheckUpdate() {
+	if !t.updateBusy.CompareAndSwap(false, true) {
+		return
+	}
+	defer t.updateBusy.Store(false)
+
+	st := t.app.CheckUpdate(context.Background(), true)
+	switch {
+	case st.State == "downloading" || st.State == "restarting":
+		showMessageBox("LinkPort 检查更新", "更新正在后台进行中，完成后会自动重启。", mbOK|mbIconInfo)
+		return
+	case st.State == "error" && !st.Available:
+		showMessageBox("LinkPort 检查更新", st.Error, mbOK|mbIconWarning)
+		return
+	case !st.Available:
+		showMessageBox("LinkPort 检查更新", "当前已是最新版本（"+st.CurrentVersion+"）。", mbOK|mbIconInfo)
+		return
+	}
+
+	if !st.CanSelfUpdate {
+		prompt := fmt.Sprintf("发现新版本 %s（当前 %s）。\n\n是否打开浏览器前往控制台下载安装包？", st.LatestVersion, st.CurrentVersion)
+		if showMessageBox("LinkPort 发现新版本", prompt, mbYesNo|mbIconInfo) == idYes && st.DownloadURL != "" {
+			openShellTarget(st.DownloadURL)
+		}
+		return
+	}
+
+	sizeMB := float64(st.Size) / (1024 * 1024)
+	prompt := fmt.Sprintf("发现新版本 %s（当前 %s，约 %.1f MB）。\n\n是否立即下载、校验 SHA-256 并自动重启更新？\n更新期间隧道会短暂断开数秒，重启后自动恢复。", st.LatestVersion, st.CurrentVersion, sizeMB)
+	if showMessageBox("LinkPort 发现新版本", prompt, mbYesNo|mbIconInfo) != idYes {
+		return
+	}
+	if err := t.app.RunUpdate(context.Background(), false); err != nil {
+		fallback := fmt.Sprintf("%s\n\n是否改为打开控制台手动下载新版？", err.Error())
+		if showMessageBox("LinkPort 更新失败", fallback, mbYesNo|mbIconWarning) == idYes && st.DownloadURL != "" {
+			openShellTarget(st.DownloadURL)
+		}
 	}
 }
 
