@@ -325,7 +325,7 @@ func (s *Server) serveSubdomain(w http.ResponseWriter, r *http.Request, domain s
 		return
 	}
 
-	t.ServeVhost(w, r, domain, appCookieName)
+	t.ServeVhost(w, r, s.publicScheme, domain, appCookieName)
 }
 
 func (s *Server) serveDownloads(w http.ResponseWriter, r *http.Request) {

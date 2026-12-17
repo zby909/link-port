@@ -113,7 +113,19 @@ func TestEndToEndFRPHTTPAndTCP(t *testing.T) {
 				return
 			}
 		}
+		if reqOrigin := r.Header.Get("Origin"); reqOrigin == "http://"+wantHost {
+			w.Header().Set("Access-Control-Allow-Origin", reqOrigin)
+			w.Header().Set("Vary", "Origin")
+		}
 		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("ETag", `W/"demo-1"`)
+			_, _ = io.WriteString(w, `<!doctype html><html><head>`+
+				`<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />`+
+				`<script type="module" crossorigin src="/assets/app.js"></script>`+
+				`<link rel="stylesheet" crossorigin href="/assets/app.css">`+
+				`</head><body><div id="root"></div></body></html>`)
 		case "/api/stream":
 			w.Header().Set("Content-Type", "text/event-stream")
 			flusher := w.(http.Flusher)
@@ -239,10 +251,11 @@ func TestEndToEndFRPHTTPAndTCP(t *testing.T) {
 	}
 
 	// 4e. Test GET, PUT, DELETE, POST through real FRP tunnel with Host/Origin rewrite & cookie stripping!
+	publicOrigin := "http://" + webSvc.Domain
 	for _, method := range []string{"GET", "PUT", "DELETE", "POST"} {
 		r, _ := http.NewRequest(method, portalURL+"/api/items/1", strings.NewReader(`{"x":1}`))
 		r.Host = webSvc.Domain
-		r.Header.Set("Origin", "https://"+webSvc.Domain)
+		r.Header.Set("Origin", publicOrigin)
 		r.Header.Set("Content-Type", "application/json")
 		r.AddCookie(appCookie)
 		r.AddCookie(&http.Cookie{Name: "app_sid", Value: "biz-123"})
@@ -256,6 +269,55 @@ func TestEndToEndFRPHTTPAndTCP(t *testing.T) {
 		if resp.StatusCode != 200 || out["method"] != method || out["appCookie"] != "biz-123" {
 			t.Fatalf("%s mismatch: status=%d body=%+v", method, resp.StatusCode, out)
 		}
+		if gotACAO := resp.Header.Get("Access-Control-Allow-Origin"); gotACAO != publicOrigin {
+			t.Fatalf("%s ACAO mismatch: got %q want %q", method, gotACAO, publicOrigin)
+		}
+		if gotACAC := resp.Header.Get("Access-Control-Allow-Credentials"); gotACAC != "true" {
+			t.Fatalf("%s ACAC mismatch: got %q want true", method, gotACAC)
+		}
+	}
+
+	// 4e2. Verify Vite HTML crossorigin rewrite, ETag tagging, and loopback ACAO stripping.
+	rHTML, _ := http.NewRequest("GET", portalURL+"/", nil)
+	rHTML.Host = webSvc.Domain
+	rHTML.Header.Set("Accept", "text/html")
+	rHTML.AddCookie(appCookie)
+	respHTML, err := noRedirect.Do(rHTML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	htmlBytes, _ := io.ReadAll(respHTML.Body)
+	respHTML.Body.Close()
+	htmlStr := string(htmlBytes)
+	if respHTML.StatusCode != 200 {
+		t.Fatalf("HTML GET failed: %d", respHTML.StatusCode)
+	}
+	if !strings.Contains(htmlStr, `<script type="module" crossorigin="use-credentials" src="/assets/app.js">`) ||
+		!strings.Contains(htmlStr, `<link rel="stylesheet" crossorigin="use-credentials" href="/assets/app.css">`) {
+		t.Fatalf("expected Vite tags rewritten to use-credentials, got: %s", htmlStr)
+	}
+	if !strings.Contains(htmlStr, `<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />`) {
+		t.Fatalf("external crossorigin tag altered: %s", htmlStr)
+	}
+	if gotETag := respHTML.Header.Get("ETag"); gotETag != `W/"demo-1-lpcred1"` {
+		t.Fatalf("unexpected ETag: %q", gotETag)
+	}
+	if gotACAO := respHTML.Header.Get("Access-Control-Allow-Origin"); gotACAO != "" {
+		t.Fatalf("loopback ACAO leaked on non-Origin GET: %q", gotACAO)
+	}
+
+	// Cross-origin request must not receive loopback ACAO.
+	rEvil, _ := http.NewRequest("GET", portalURL+"/api/items/1", nil)
+	rEvil.Host = webSvc.Domain
+	rEvil.Header.Set("Origin", "https://evil.example")
+	rEvil.AddCookie(appCookie)
+	respEvil, err := noRedirect.Do(rEvil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respEvil.Body.Close()
+	if gotACAO := respEvil.Header.Get("Access-Control-Allow-Origin"); gotACAO != "" {
+		t.Fatalf("loopback ACAO leaked to cross-origin caller: %q", gotACAO)
 	}
 
 	// 4f. Test SSE streaming through real FRP tunnel!
