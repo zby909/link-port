@@ -182,4 +182,47 @@ func TestEdgeHeaderSecurity(t *testing.T) {
 	if rec2.Code != 404 {
 		t.Fatalf("expected 404 for unknown subdomain with valid edge key, got %d", rec2.Code)
 	}
+
+	// Container / bridge IP / IPv6 / internal hostname probes to /healthz must return 200.
+	for _, host := range []string{"172.18.0.5:3000", "10.0.0.9:3000", "[::1]:3000", "q2-docker-app:3000", "portal.example.test"} {
+		req := httptest.NewRequest("GET", "http://127.0.0.1:3000/healthz", nil)
+		req.Host = host
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"version":"3.0"`) {
+			t.Fatalf("healthz for host %q failed: %d %s", host, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Tunnel subdomain /healthz must NOT be intercepted by gateway health check.
+	reqSub := httptest.NewRequest("GET", "https://lp-alice-app.example.test/healthz", nil)
+	recSub := httptest.NewRecorder()
+	h.ServeHTTP(recSub, reqSub)
+	if recSub.Code != 404 {
+		t.Fatalf("expected tunnel subdomain /healthz to dispatch to serveSubdomain (404), got %d", recSub.Code)
+	}
+
+	reqRelay := httptest.NewRequest("GET", "https://portal.example.test/healthz", nil)
+	reqRelay.Header.Set("X-Relay-Public-Host", "lp-alice-app.example.test")
+	reqRelay.Header.Set("X-Relay-Edge-Key", edgeKey)
+	recRelay := httptest.NewRecorder()
+	h.ServeHTTP(recRelay, reqRelay)
+	if recRelay.Code != 404 {
+		t.Fatalf("expected relayed /healthz to dispatch to serveSubdomain (404), got %d", recRelay.Code)
+	}
+
+	// Uppercase / padded LINKPORT_ADMIN_SHA256 must normalize cleanly so admin can log in.
+	upperSrv, err := New(filepath.Join(t.TempDir(), "state.json"), "  "+strings.ToUpper(digest("admin-secret-key-123"))+"\n")
+	if err != nil {
+		t.Fatalf("uppercase admin hash rejected: %v", err)
+	}
+	payload, _ := json.Marshal(contract.Input{Name: "admin", Password: "admin-secret-key-123"})
+	loginReq := httptest.NewRequest("POST", "https://portal.example.test/api/login", bytes.NewReader(payload))
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginReq.Header.Set("X-LinkPort", "1")
+	loginRec := httptest.NewRecorder()
+	upperSrv.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != 200 {
+		t.Fatalf("expected uppercase admin hash login 200, got %d %s", loginRec.Code, loginRec.Body.String())
+	}
 }

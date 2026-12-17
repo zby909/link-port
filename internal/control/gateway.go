@@ -24,9 +24,9 @@ const (
 func hostWithoutPort(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if h, _, err := net.SplitHostPort(raw); err == nil {
-		return strings.ToLower(h)
+		return strings.ToLower(strings.Trim(h, "[]"))
 	}
-	return strings.ToLower(raw)
+	return strings.ToLower(strings.Trim(raw, "[]"))
 }
 
 func safeNextPath(raw string) string {
@@ -55,17 +55,24 @@ func isBrowserNavigation(r *http.Request) bool {
 	return strings.Contains(accept, "text/html") || accept == "" || accept == "*/*"
 }
 
-func (s *Server) resolveRequestHost(r *http.Request) (string, bool) {
+func (s *Server) resolveRequestHost(r *http.Request) (host string, fromRelay bool, ok bool) {
 	rawHost := hostWithoutPort(r.Host)
 	relayHost := strings.ToLower(strings.TrimSpace(r.Header.Get(relayHostHeader)))
 	relayKey := r.Header.Get(relayEdgeHeader)
 	if relayHost != "" || relayKey != "" {
 		if s.edgeKey == "" || !equal(s.edgeKey, relayKey) || !contract.ValidDomain(relayHost) || relayHost == s.publicHost {
-			return "", false
+			return "", false, false
 		}
-		return relayHost, true
+		return relayHost, true, true
 	}
-	return rawHost, true
+	return rawHost, false, true
+}
+
+func (s *Server) isTunnelHost(host string) bool {
+	if host == "" || host == s.publicHost {
+		return false
+	}
+	return s.domainBase != "" && strings.HasSuffix(host, "."+s.domainBase)
 }
 
 func (s *Server) canAccessServiceLocked(user string, svc contract.Service) bool {
@@ -102,14 +109,15 @@ func (s *Server) findHTTPServiceByDomainLocked(domain string) (contract.Service,
 // 4. Portal SSO bridge (/auth/bridge) and authenticated client downloads (/downloads/)
 func (s *Server) Entries(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		effectiveHost, ok := s.resolveRequestHost(r)
+		effectiveHost, fromRelay, ok := s.resolveRequestHost(r)
 		if !ok {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
 
-		// Health check on the portal host (or direct probe without relay headers).
-		if r.URL.Path == "/healthz" && r.Header.Get(relayHostHeader) == "" && (effectiveHost == s.publicHost || effectiveHost == "127.0.0.1" || effectiveHost == "localhost") {
+		// Health check on the portal host or any non-tunnel probe host
+		// (e.g., Docker bridge IP, loopback, container hostname).
+		if r.URL.Path == "/healthz" && !fromRelay && !s.isTunnelHost(effectiveHost) {
 			w.Header().Set("Content-Type", "application/json")
 			s.mu.Lock()
 			t := s.tunnel
@@ -124,7 +132,7 @@ func (s *Server) Entries(next http.Handler) http.Handler {
 		}
 
 		// Embedded frps WebSocket tunnel entry on the portal host.
-		if effectiveHost == s.publicHost && r.URL.Path == "/~!frp" && r.Method == http.MethodGet && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		if !fromRelay && effectiveHost == s.publicHost && r.URL.Path == "/~!frp" && r.Method == http.MethodGet && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 			s.mu.Lock()
 			t := s.tunnel
 			s.mu.Unlock()
@@ -137,7 +145,7 @@ func (s *Server) Entries(next http.Handler) http.Handler {
 		}
 
 		// Independent tunnel subdomain traffic (native Host from upgraded StackNest OR CF Worker).
-		if effectiveHost != s.publicHost && effectiveHost != "127.0.0.1" && effectiveHost != "localhost" {
+		if fromRelay || (effectiveHost != s.publicHost && effectiveHost != "127.0.0.1" && effectiveHost != "localhost" && effectiveHost != "::1") {
 			s.serveSubdomain(w, r, effectiveHost)
 			return
 		}

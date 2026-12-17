@@ -126,6 +126,7 @@ func random(n int) string    { b := make([]byte, n); _, _ = rand.Read(b); return
 func equal(a, b string) bool { return a != "" && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
 
 func New(path, adminHash string) (*Server, error) {
+	adminHash = strings.ToLower(strings.TrimSpace(adminHash))
 	if b, e := hex.DecodeString(adminHash); e != nil || len(b) != 32 {
 		return nil, errors.New("set the SHA-256 verifier for the admin account")
 	}
