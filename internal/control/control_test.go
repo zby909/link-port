@@ -61,30 +61,36 @@ func TestControlAuthAndDomainAllocation(t *testing.T) {
 	const alice2 = "alice@other.test"
 	const bob = "bob@company.test"
 
-	// Invite alice with explicit ports, alice2 with auto-disambiguated handle, bob with AllowAllPorts.
+	// Invite alice without specifying ports (any loopback port allowed), alice2 with auto-disambiguated handle, bob with custom handle.
 	var inv struct{ Code, Handle string }
-	call("admin", "invite", contract.Input{Name: alice, Ports: []int{4318, 22}}, 200, &inv)
+	call("admin", "invite", contract.Input{Name: alice}, 200, &inv)
 	if inv.Handle != "alice" {
 		t.Fatalf("expected handle alice, got %q", inv.Handle)
 	}
 	call(alice, "login", contract.Input{Name: alice, Password: key, Code: inv.Code}, 200, nil)
 
+	// Legacy Ports field is still accepted for backward compatibility and normalized to unrestricted.
 	call("admin", "invite", contract.Input{Name: alice2, Ports: []int{3000}}, 200, &inv)
 	if inv.Handle != "alice2" {
 		t.Fatalf("expected disambiguated handle alice2, got %q", inv.Handle)
 	}
 	call(alice2, "login", contract.Input{Name: alice2, Password: key, Code: inv.Code}, 200, nil)
 
-	call("admin", "invite", contract.Input{Name: bob, Handle: "bobdev", AllowAllPorts: true}, 200, &inv)
+	call("admin", "invite", contract.Input{Name: bob, Handle: "bobdev"}, 200, &inv)
 	if inv.Handle != "bobdev" {
 		t.Fatalf("expected custom handle bobdev, got %q", inv.Handle)
 	}
 	call(bob, "login", contract.Input{Name: bob, Password: key, Code: inv.Code}, 200, nil)
 
-	// Non-admin cannot invite.
+	// Non-admin cannot invite or reset passwords.
 	call(alice, "invite", empty, 403, nil)
-	// Unauthorized port rejected for alice, allowed for bob.
-	call(alice, "create", contract.Input{Alias: "app", Port: 9999, Protocol: "http"}, 403, nil)
+	call(alice, "reset-password", contract.Input{Name: bob}, 403, nil)
+	// Invalid port numbers are rejected (400), while any valid loopback port 1..65535 is allowed.
+	call(alice, "create", contract.Input{Alias: "badport0", Port: 0, Protocol: "http"}, 400, nil)
+	call(alice, "create", contract.Input{Alias: "badport70k", Port: 70000, Protocol: "http"}, 400, nil)
+	var extraSvc contract.Service
+	call(alice, "create", contract.Input{Alias: "anyport", Port: 9999, Protocol: "http"}, 200, &extraSvc)
+	call(alice, "delete", contract.Input{ID: extraSvc.ID}, 200, nil)
 
 	// Same alias ("codeup") for alice and alice2 produces distinct non-colliding subdomains!
 	var svcAlice, svcAlice2, svcBob contract.Service
@@ -483,5 +489,158 @@ func TestDownloadManifestEndpoint(t *testing.T) {
 	h.ServeHTTP(recBad, reqBad)
 	if recBad.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for unknown download path, got %d", recBad.Code)
+	}
+}
+
+func TestPasswordChangeAdminResetAndLegacyPortMigration(t *testing.T) {
+	const adminKey = "admin-key-pwd-test-1234567890"
+	const alice = "alice@company.test"
+	const pass1 = "alice-initial-password-1234"
+	const pass2 = "alice-second-password-5678"
+	const pass3 = "alice-third-password-9012"
+	const pass4 = "alice-reset-password-3456"
+
+	file := filepath.Join(t.TempDir(), "state.json")
+	s, err := New(file, digest(adminKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Configure("https://portal.example.test", "example.test", "lp-", "", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	cookies := map[string]*http.Cookie{}
+	call := func(who, action string, in contract.Input, want int, out any) {
+		t.Helper()
+		b, _ := json.Marshal(in)
+		r := httptest.NewRequest("POST", "https://portal.example.test/api/"+action, bytes.NewReader(b))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-LinkPort", "1")
+		if c := cookies[who]; c != nil {
+			r.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, r)
+		if rec.Code != want {
+			t.Fatalf("%s /api/%s got %d (want %d): %s", who, action, rec.Code, want, rec.Body.String())
+		}
+		for _, c := range rec.Result().Cookies() {
+			cookies[who] = c
+		}
+		if out != nil {
+			if err := json.Unmarshal(rec.Body.Bytes(), out); err != nil {
+				t.Fatalf("unmarshal %s: %v", action, err)
+			}
+		}
+	}
+
+	call("admin", "login", contract.Input{Name: "admin", Password: adminKey}, 200, nil)
+	var inv struct{ Code, Handle string }
+	call("admin", "invite", contract.Input{Name: alice, Handle: "alice"}, 200, &inv)
+	call("b1", "login", contract.Input{Name: alice, Password: pass1, Code: inv.Code}, 200, nil)
+	call("b2", "login", contract.Input{Name: alice, Password: pass1}, 200, nil)
+
+	// Create a service so we can confirm admin reset preserves it.
+	var svc contract.Service
+	call("b1", "create", contract.Input{Alias: "codeup", Protocol: "http", Port: 4318}, 200, &svc)
+
+	// Bind two desktop devices.
+	var dev1, dev2 struct {
+		DeviceID    string `json:"deviceId"`
+		DeviceToken string `json:"deviceToken"`
+	}
+	call("b1-desk", "login", contract.Input{Name: alice, Password: pass1}, 200, nil)
+	call("b1-desk", "device/issue", contract.Input{DeviceName: "PC-1"}, 200, &dev1)
+	call("d1", "device/auth", contract.Input{DeviceID: dev1.DeviceID, DeviceToken: dev1.DeviceToken}, 200, nil)
+
+	call("b2-desk", "login", contract.Input{Name: alice, Password: pass1}, 200, nil)
+	call("b2-desk", "device/issue", contract.Input{DeviceName: "PC-2"}, 200, &dev2)
+	call("d2", "device/auth", contract.Input{DeviceID: dev2.DeviceID, DeviceToken: dev2.DeviceToken}, 200, nil)
+
+	// Validation checks.
+	call("admin", "password", contract.Input{Password: adminKey, NewPassword: "new-admin-pass-123456"}, 403, nil)
+	var errBody map[string]string
+	call("b1", "password", contract.Input{Password: "wrong-current-password", NewPassword: pass2}, 403, &errBody)
+	if errBody["code"] != contract.CodeInvalidPassword {
+		t.Fatalf("expected INVALID_PASSWORD, got %+v", errBody)
+	}
+	call("b1", "password", contract.Input{Password: pass1, NewPassword: "short"}, 400, nil)
+	call("b1", "password", contract.Input{Password: pass1, NewPassword: pass1}, 400, nil)
+
+	// 1. Desktop device d1 changes password with default revokeOthers=true:
+	//    d1 (and paired b1-desk) stays alive; d2, b1, and b2 are revoked; cookie rotates.
+	oldD1Cookie := cookies["d1"].Value
+	var chRes struct {
+		OK              bool `json:"ok"`
+		RevokedSessions int  `json:"revokedSessions"`
+		RevokedDevices  int  `json:"revokedDevices"`
+	}
+	call("d1", "password", contract.Input{Password: pass1, NewPassword: pass2}, 200, &chRes)
+	if !chRes.OK || chRes.RevokedDevices != 1 || chRes.RevokedSessions != 2 {
+		t.Fatalf("unexpected desktop password change result: %+v", chRes)
+	}
+	if cookies["d1"].Value == oldD1Cookie {
+		t.Fatal("expected session cookie rotation on password change")
+	}
+	call("d1", "state", contract.Input{}, 200, nil)
+	call("b1-desk", "state", contract.Input{}, 200, nil)
+	call("d2", "state", contract.Input{}, 401, nil)
+	call("b1", "state", contract.Input{}, 401, nil)
+	call("b2", "state", contract.Input{}, 401, nil)
+	call("check-old", "login", contract.Input{Name: alice, Password: pass1}, 401, nil)
+
+	// 2. Browser logs in with pass2 and changes to pass3 with revokeOthers=false: d1 stays alive.
+	call("b3", "login", contract.Input{Name: alice, Password: pass2}, 200, nil)
+	keepOthers := false
+	call("b3", "password", contract.Input{Password: pass2, NewPassword: pass3, RevokeOthers: &keepOthers}, 200, &chRes)
+	if chRes.RevokedDevices != 0 || chRes.RevokedSessions != 0 {
+		t.Fatalf("expected 0 revocations when revokeOthers=false, got %+v", chRes)
+	}
+	call("d1", "state", contract.Input{}, 200, nil)
+	call("b3", "state", contract.Input{}, 200, nil)
+
+	// 3. Admin resets alice's password: d1 and b3 are severed, old password fails,
+	//    service & handle are preserved, and alice can re-activate with pass4.
+	var resetRes struct {
+		Code   string `json:"code"`
+		Handle string `json:"handle"`
+		Reset  bool   `json:"reset"`
+	}
+	call("admin", "reset-password", contract.Input{Name: alice}, 200, &resetRes)
+	if !resetRes.Reset || resetRes.Code == "" || resetRes.Handle != "alice" {
+		t.Fatalf("unexpected reset-password response: %+v", resetRes)
+	}
+	call("d1", "state", contract.Input{}, 401, nil)
+	call("b3", "state", contract.Input{}, 401, nil)
+	call("d1-reauth", "device/auth", contract.Input{DeviceID: dev1.DeviceID, DeviceToken: dev1.DeviceToken}, 401, nil)
+	call("check-pass3", "login", contract.Input{Name: alice, Password: pass3}, 401, nil)
+
+	call("b4", "login", contract.Input{Name: alice, Password: pass4, Code: resetRes.Code}, 200, nil)
+	// Replaying the reset code must fail.
+	call("b4-replay", "login", contract.Input{Name: alice, Password: pass4, Code: resetRes.Code}, 401, nil)
+
+	var st contract.Status
+	call("b4", "state", contract.Input{}, 200, &st)
+	if st.Me.Handle != "alice" || len(st.Services) != 1 || st.Services[0].ID != svc.ID || st.Services[0].Domain != "lp-alice-codeup.example.test" {
+		t.Fatalf("service/handle not preserved after reset-password: me=%+v services=%+v", st.Me, st.Services)
+	}
+
+	// 4. Legacy state.json with AllowAllPorts=false & Ports=[4318] migrates cleanly on reload.
+	s.mu.Lock()
+	a := s.db.Accounts[alice]
+	a.Profile.AllowAllPorts = false
+	a.Profile.Ports = []int{4318}
+	s.db.Accounts[alice] = a
+	snap := s.db
+	s.mu.Unlock()
+	if err := s.save(snap, "legacy test"); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := New(file, digest(adminKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s2.db.Accounts[alice].Profile.AllowAllPorts || len(s2.db.Accounts[alice].Profile.Ports) != 0 {
+		t.Fatalf("expected legacy account migrated to AllowAllPorts=true, got %+v", s2.db.Accounts[alice].Profile)
 	}
 }

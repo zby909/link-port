@@ -6,7 +6,7 @@ import (
 )
 
 // Version is the single source of truth for both portal and desktop releases.
-const Version = "3.2.0"
+const Version = "3.2.1"
 
 // UpdateAsset describes one downloadable desktop client archive hosted by the portal.
 type UpdateAsset struct {

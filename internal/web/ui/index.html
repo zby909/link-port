@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>LinkPort 3.2.0 · 私有 FRP 隧道网关</title>
+    <title>LinkPort 3.2.1 · 私有 FRP 隧道网关</title>
     <link rel="stylesheet" href="/style.css" />
     <script defer src="/app.js"></script>
   </head>
@@ -22,6 +22,7 @@
           >LinkPort</strong
         ><span class="mode">管理控制台</span><span class="grow"></span
         ><span id="who"></span
+        ><button class="minor" id="changePwd" hidden>修改密码</button
         ><button class="minor" id="logout" hidden>退出登录</button
         ><button class="minor danger" id="exit" hidden>退出后台程序</button>
       </nav>
@@ -29,7 +30,7 @@
     <main>
       <section id="welcome" hidden>
         <article class="intro">
-          <small>LINKPORT 3.2.0 &nbsp; / &nbsp; PRIVATE FRP GATEWAY</small>
+          <small>LINKPORT 3.2.1 &nbsp; / &nbsp; PRIVATE FRP GATEWAY</small>
           <h1>随处访问<br />本机服务。</h1>
           <svg
             class="route"
@@ -80,7 +81,7 @@
           <div id="portalBanner" class="banner" hidden></div>
           <div class="tabs">
             <button class="tab on" id="signin">登录</button
-            ><button class="tab" id="signup">接受邀请</button>
+            ><button class="tab" id="signup">接受邀请 / 重置密码</button>
           </div>
           <form id="auth">
             <label
@@ -93,7 +94,7 @@
                 maxlength="150"
             /></label>
             <label id="codelabel" hidden
-              >一次性邀请码<input
+              >一次性邀请码 / 重置码<input
                 name="code"
                 id="code"
                 autocomplete="off"
@@ -118,7 +119,7 @@
             <button class="primary fill" id="authenticate">进入控制台 ↗</button>
           </form>
           <p class="note" id="loginhelp">
-            首次使用请向管理员索取邀请。管理员请使用 admin 和专用登录密钥。
+            首次使用或忘记密码请联系管理员获取一次性码。管理员请使用 admin 和专用登录密钥。
           </p>
         </div>
       </section>
@@ -184,28 +185,17 @@
               maxlength="16"
               placeholder="例如 baoyi（小写字母和数字）"
           /></label>
-          <label class="check"
-            ><input type="checkbox" id="inviteAllPorts" name="allowAllPorts" />
-            允许发布本机任意端口（仅限 127.0.0.1）</label
-          >
-          <label id="invitePortsWrap"
-            >允许的本机端口<input
-              name="ports"
-              id="invitePorts"
-              required
-              placeholder="例如 4318, 3000, 22, 3306"
-          /></label>
           <p class="note">
-            仅允许转发提供服务电脑自身的 127.0.0.1 回环端口，最多 32 个，用逗号分隔。
+            成员激活后可自行配置本机 127.0.0.1 任意端口（1–65535），默认仅本人可见。
           </p>
-          <button class="primary fill">生成一次性邀请</button>
+          <button class="primary fill">生成一次性邀请码</button>
         </form>
 
         <div id="issued" hidden>
-          <p>邀请仅显示一次，24 小时内有效。请通过私密渠道发给受邀人。</p>
+          <p id="issuedDesc">邀请码仅显示一次，24 小时内有效。请通过私密渠道发给受邀人。</p>
           <p class="note" id="issuedMeta"></p>
           <code id="issuedCode"></code
-          ><button class="primary fill" id="copyinvite">复制邀请码</button>
+          ><button class="primary fill" id="copyinvite">复制一次性码</button>
         </div>
 
         <form id="service" hidden>
@@ -225,16 +215,14 @@
             </select></label
           >
           <div id="domainPreview" class="preview-box"></div>
-          <label id="svcPortSelectWrap"
-            >本机端口（127.0.0.1）<select id="svcPortSelect"></select
-          ></label>
-          <label id="svcPortInputWrap" hidden
+          <label
             >本机端口（127.0.0.1）<input
               type="number"
               id="svcPortInput"
               min="1"
               max="65535"
-              placeholder="例如 4318"
+              required
+              placeholder="例如 4318、3000、5173"
           /></label>
           <label class="check" id="svcRewriteWrap"
             ><input type="checkbox" id="svcRewrite" checked />
@@ -249,15 +237,13 @@
 
         <form id="editService" hidden>
           <div id="editTarget" class="preview-box"></div>
-          <label id="editPortSelectWrap"
-            >本机端口（127.0.0.1）<select id="editPortSelect"></select
-          ></label>
-          <label id="editPortInputWrap" hidden
+          <label
             >本机端口（127.0.0.1）<input
               type="number"
               id="editPortInput"
               min="1"
               max="65535"
+              required
           /></label>
           <label class="check" id="editRewriteWrap"
             ><input type="checkbox" id="editRewrite" />
@@ -308,11 +294,55 @@
           /></label>
           <button class="primary fill">验证并继续</button>
         </form>
+
+        <form id="passwordForm" hidden>
+          <label
+            >当前密码<input
+              type="password"
+              id="pwdCurrent"
+              name="password"
+              minlength="12"
+              maxlength="256"
+              autocomplete="current-password"
+              placeholder="请输入当前密码"
+              required
+          /></label>
+          <label
+            >新密码<input
+              type="password"
+              id="pwdNew"
+              name="newPassword"
+              minlength="12"
+              maxlength="256"
+              autocomplete="new-password"
+              placeholder="至少 12 位"
+              required
+          /></label>
+          <label
+            >确认新密码<input
+              type="password"
+              id="pwdConfirm"
+              name="confirmPassword"
+              minlength="12"
+              maxlength="256"
+              autocomplete="new-password"
+              placeholder="请再次输入新密码"
+              required
+          /></label>
+          <label class="check"
+            ><input type="checkbox" id="pwdRevokeOthers" checked />
+            同时退出其他浏览器并解绑其他已登录设备（推荐）</label
+          >
+          <p class="note" style="margin-top: 0">
+            修改后将保留当前登录状态；若在桌面端修改，本机正在运行的隧道不受影响。
+          </p>
+          <button class="primary fill">确认修改密码</button>
+        </form>
       </dialog>
       <div role="status" id="toast" hidden></div>
     </main>
     <footer>
-      <span id="buildVersion">LinkPort &nbsp; 3.2.0</span
+      <span id="buildVersion">LinkPort &nbsp; 3.2.1</span
       ><span>FRP 隧道 · 托盘常驻 · 邀请制 · 统一登录隔离</span>
     </footer>
   </body>

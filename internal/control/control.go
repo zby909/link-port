@@ -239,9 +239,18 @@ func (s *Server) migrateLoadedState() error {
 	changed := false
 	for _, name := range slices.Sorted(maps.Keys(s.db.Accounts)) {
 		a := s.db.Accounts[name]
+		acctChanged := false
 		if !contract.ValidHandle(a.Profile.Handle) {
 			a.Profile.Handle = uniqueHandle(contract.SanitizeHandle(name), used)
 			used[a.Profile.Handle] = true
+			acctChanged = true
+		}
+		if !a.Profile.AllowAllPorts || len(a.Profile.Ports) > 0 {
+			a.Profile.AllowAllPorts = true
+			a.Profile.Ports = nil
+			acctChanged = true
+		}
+		if acctChanged {
 			s.db.Accounts[name] = a
 			changed = true
 		}
@@ -736,6 +745,60 @@ func (s *Server) disconnectDeviceLocked(deviceID string) ([]string, []context.Ca
 	return keys, cancels
 }
 
+// severUserLocked clears all in-memory sessions, app sessions, SSO tickets,
+// leases, device bindings, visitors, and active requests for user.
+// Caller must hold s.mu and execute the returned cancels/keys after unlocking.
+func (s *Server) severUserLocked(user string) ([]string, []context.CancelFunc) {
+	var disconnect []string
+	var cancels []context.CancelFunc
+	for id, v := range s.db.Services {
+		if v.Owner == user {
+			k, cn := s.disconnectLeaseLocked(id)
+			disconnect = append(disconnect, k...)
+			cancels = append(cancels, cn...)
+		}
+	}
+	for id, l := range s.leases {
+		if l.Owner == user {
+			k, cn := s.disconnectLeaseLocked(id)
+			disconnect = append(disconnect, k...)
+			cancels = append(cancels, cn...)
+		}
+	}
+	for devID, dev := range s.db.Devices {
+		if dev.User == user {
+			k, cn := s.disconnectDeviceLocked(devID)
+			disconnect = append(disconnect, k...)
+			cancels = append(cancels, cn...)
+		}
+	}
+	for k, v := range s.sessions {
+		if v.User == user {
+			delete(s.sessions, k)
+		}
+	}
+	for k, as := range s.appSessions {
+		if as.User == user {
+			delete(s.appSessions, k)
+		}
+	}
+	for k, tk := range s.tickets {
+		if tk.User == user {
+			delete(s.tickets, k)
+		}
+	}
+	for gid, vg := range s.visitors {
+		if vg.User == user {
+			delete(s.visitors, gid)
+			disconnect = append(disconnect, "visitor:"+gid)
+		}
+	}
+	cancels = append(cancels, s.collectCancelsLocked(func(ar activeRequest) bool {
+		return ar.User == user
+	})...)
+	return disconnect, cancels
+}
+
 func (s *Server) disconnectKeys(keys []string) {
 	if len(keys) == 0 {
 		return
@@ -946,7 +1009,7 @@ func (s *Server) login(w http.ResponseWriter, in contract.Input, now int64) {
 		hash = password(in.Password, salt)
 	} else {
 		computed := password(in.Password, a.Salt)
-		if !exists || !equal(a.Hash, computed) {
+		if !exists || a.Profile.Expires != 0 || a.Hash == "" || !equal(a.Hash, computed) {
 			denied()
 			return
 		}
@@ -1157,6 +1220,271 @@ func (s *Server) deviceElevate(w http.ResponseWriter, sid string, in contract.In
 	send(w, map[string]any{"ok": true, "elevatedUntil": until})
 }
 
+func (s *Server) changePassword(w http.ResponseWriter, sid string, in contract.Input, now int64) {
+	select {
+	case s.auth <- struct{}{}:
+		defer func() { <-s.auth }()
+	default:
+		failCode(w, 429, contract.CodeRateLimited, "请稍后重试")
+		return
+	}
+	if len(in.Password) < 12 || len(in.Password) > 256 {
+		failCode(w, 403, contract.CodeInvalidPassword, "当前密码不正确")
+		return
+	}
+	if len(in.NewPassword) < 12 || len(in.NewPassword) > 256 {
+		fail(w, 400, "新密码长度需为 12 至 256 位")
+		return
+	}
+	if in.NewPassword == in.Password {
+		fail(w, 400, "新密码不能与当前密码相同")
+		return
+	}
+
+	s.mu.Lock()
+	sess, ok := s.sessions[sid]
+	if !ok || now >= sess.Until {
+		if ok {
+			delete(s.sessions, sid)
+		}
+		s.mu.Unlock()
+		failCode(w, 401, contract.CodeSessionExpired, "登录已过期，请重新登录")
+		return
+	}
+	user := sess.User
+	if user == "admin" {
+		s.mu.Unlock()
+		fail(w, 403, "管理员密码由环境变量 LINKPORT_ADMIN_SHA256 控制，请在部署平台修改")
+		return
+	}
+	if !s.checkThrottleLocked("pwd:"+user, now) {
+		s.mu.Unlock()
+		failCode(w, 429, contract.CodeRateLimited, "尝试次数过多，请稍后重试")
+		return
+	}
+	acct, exists := s.db.Accounts[user]
+	if !exists || acct.Profile.Expires != 0 {
+		delete(s.sessions, sid)
+		s.mu.Unlock()
+		failCode(w, 401, contract.CodeMemberRevoked, "成员账号已失效")
+		return
+	}
+	s.mu.Unlock()
+
+	computed := password(in.Password, acct.Salt)
+	if acct.Hash == "" || !equal(acct.Hash, computed) {
+		failCode(w, 403, contract.CodeInvalidPassword, "当前密码不正确")
+		return
+	}
+
+	newSalt := random(16)
+	newHash := password(in.NewPassword, newSalt)
+	revokeOthers := true
+	if in.RevokeOthers != nil {
+		revokeOthers = *in.RevokeOthers
+	}
+
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+
+	s.mu.Lock()
+	curSess, stillOK := s.sessions[sid]
+	if !stillOK || now >= curSess.Until || curSess.User != user {
+		s.mu.Unlock()
+		failCode(w, 401, contract.CodeSessionExpired, "登录已过期，请重新登录")
+		return
+	}
+	curAcct, stillExists := s.db.Accounts[user]
+	if !stillExists || curAcct.Profile.Expires != 0 || curAcct.Hash != acct.Hash {
+		s.mu.Unlock()
+		failCode(w, 409, contract.CodeTxConflict, "账号状态已变更，请重试")
+		return
+	}
+	keepDev := curSess.DeviceID
+	d := s.next()
+	curAcct.Salt = newSalt
+	curAcct.Hash = newHash
+	curAcct.Invitation = ""
+	d.Accounts[user] = curAcct
+	if revokeOthers {
+		for devID, dev := range d.Devices {
+			if dev.User == user && (keepDev == "" || devID != keepDev) {
+				delete(d.Devices, devID)
+			}
+		}
+	}
+	logMsg := "修改密码  " + user
+	if revokeOthers {
+		logMsg += "（已注销其他会话与设备）"
+	}
+	txCandidate := withLogEvent(d, logMsg)
+	txBaseVer := s.stateVer
+	s.mu.Unlock()
+
+	tmpPath, err := s.prepareStateDiskLocked(txCandidate)
+	if err != nil {
+		log.Printf("save password: %v", err)
+		fail(w, 500, "无法写入数据目录")
+		return
+	}
+
+	commitNow := time.Now().Unix()
+	var (
+		disconnect []string
+		cancels    []context.CancelFunc
+		revSess    int
+		revDev     int
+		newKey     string
+		maxAge     int
+	)
+	s.mu.Lock()
+	curSess, stillOK = s.sessions[sid]
+	if !stillOK || commitNow >= curSess.Until || curSess.User != user {
+		s.mu.Unlock()
+		abortAtomicFile(tmpPath)
+		failCode(w, 401, contract.CodeSessionExpired, "登录已过期，请重新登录")
+		return
+	}
+	if s.stateVer != txBaseVer {
+		s.mu.Unlock()
+		abortAtomicFile(tmpPath)
+		failCode(w, 409, contract.CodeTxConflict, "并发操作冲突，请重试")
+		return
+	}
+	prevDevices := s.db.Devices
+	if err := commitAtomicFile(tmpPath, s.path); err != nil {
+		s.mu.Unlock()
+		log.Printf("commit password: %v", err)
+		fail(w, 500, "无法写入数据目录")
+		return
+	}
+	s.publishStateLocked(txCandidate)
+	delete(s.throttle, "pwd:"+user)
+
+	// Rotate the active session cookie and elevate after verifying the current password.
+	newKey = random(32)
+	newSID := digest(newKey)
+	delete(s.sessions, sid)
+	curSess.ElevatedUntil = commitNow + elevateLifetime
+	s.sessions[newSID] = curSess
+	for k, as := range s.appSessions {
+		if as.MainSID == sid {
+			as.MainSID = newSID
+			s.appSessions[k] = as
+		}
+	}
+	for k, tk := range s.tickets {
+		if tk.MainSID == sid {
+			tk.MainSID = newSID
+			s.tickets[k] = tk
+		}
+	}
+	for id, l := range s.leases {
+		if l.Session == sid {
+			l.Session = newSID
+			s.leases[id] = l
+		}
+	}
+	for gid, vg := range s.visitors {
+		if vg.Session == sid {
+			vg.Session = newSID
+			s.visitors[gid] = vg
+		}
+	}
+	for id, ar := range s.activeReqs {
+		if ar.MainSID == sid {
+			ar.MainSID = newSID
+			s.activeReqs[id] = ar
+		}
+	}
+
+	if revokeOthers {
+		keepDev = curSess.DeviceID
+		for devID, dev := range prevDevices {
+			if dev.User == user && (keepDev == "" || devID != keepDev) {
+				revDev++
+				k, cn := s.disconnectDeviceLocked(devID)
+				disconnect = append(disconnect, k...)
+				cancels = append(cancels, cn...)
+			}
+		}
+		for k, other := range s.sessions {
+			if other.User != user || k == newSID {
+				continue
+			}
+			if keepDev != "" && other.DeviceID == keepDev {
+				continue
+			}
+			delete(s.sessions, k)
+			revSess++
+		}
+		for k, as := range s.appSessions {
+			if as.User != user {
+				continue
+			}
+			if _, alive := s.sessions[as.MainSID]; !alive {
+				delete(s.appSessions, k)
+			}
+		}
+		for k, tk := range s.tickets {
+			if tk.User != user {
+				continue
+			}
+			if _, alive := s.sessions[tk.MainSID]; !alive {
+				delete(s.tickets, k)
+			}
+		}
+		for id, l := range s.leases {
+			if l.Owner != user {
+				continue
+			}
+			if l.DeviceID != "" && l.DeviceID == keepDev {
+				continue
+			}
+			if l.DeviceID == "" && l.Session == newSID {
+				continue
+			}
+			k, cn := s.disconnectLeaseLocked(id)
+			disconnect = append(disconnect, k...)
+			cancels = append(cancels, cn...)
+		}
+		for gid, vg := range s.visitors {
+			if vg.User != user {
+				continue
+			}
+			if vg.DeviceID != "" && vg.DeviceID == keepDev {
+				continue
+			}
+			if vg.DeviceID == "" && vg.Session == newSID {
+				continue
+			}
+			delete(s.visitors, gid)
+			disconnect = append(disconnect, "visitor:"+gid)
+		}
+		cancels = append(cancels, s.collectCancelsLocked(func(ar activeRequest) bool {
+			if ar.User != user {
+				return false
+			}
+			_, alive := s.sessions[ar.MainSID]
+			return !alive
+		})...)
+	}
+	maxAge = int(curSess.Until - commitNow)
+	if maxAge < 60 {
+		maxAge = 60
+	}
+	s.mu.Unlock()
+
+	cancelAll(cancels)
+	s.disconnectKeys(disconnect)
+	s.setSessionCookie(w, newKey, maxAge)
+	send(w, map[string]any{
+		"ok":              true,
+		"revokedSessions": revSess,
+		"revokedDevices":  revDev,
+	})
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	if r.Method != "POST" || r.Header.Get("X-LinkPort") != "1" || r.Header.Get("Content-Type") != "application/json" {
@@ -1204,6 +1532,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if action == "device/elevate" {
 		s.deviceElevate(w, sid, in, now)
+		return
+	}
+	if action == "password" {
+		s.changePassword(w, sid, in, now)
 		return
 	}
 
@@ -1263,7 +1595,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		me.Name = name
 	}
 
-	if !admin && (action == "invite" || action == "revoke") {
+	if !admin && (action == "invite" || action == "revoke" || action == "reset-password") {
 		s.mu.Unlock()
 		fail(w, 403, "仅管理员可操作")
 		return
@@ -1452,21 +1784,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			statusCode, errMsg = 400, "请填写有效的成员邮箱"
 			break
 		}
-		if !in.AllowAllPorts && (len(in.Ports) == 0 || len(in.Ports) > 32) {
-			statusCode, errMsg = 400, "请填写 1 至 32 个已批准的本机端口，或勾选允许全部本机端口"
-			break
-		}
-		badPort := false
-		for _, p := range in.Ports {
-			if p < 1 || p > 65535 {
-				badPort = true
-				break
-			}
-		}
-		if badPort {
-			statusCode, errMsg = 400, "端口应为 1 至 65535"
-			break
-		}
 		old, exists := s.db.Accounts[in.Name]
 		if exists && (old.Profile.Expires == 0 || old.Profile.Expires > now) {
 			statusCode, errMsg = 409, "邮箱已激活或有未到期的邀请"
@@ -1475,19 +1792,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !exists && len(s.db.Accounts) >= 300 {
 			statusCode, errMsg = 409, "成员名额已满，请先清理过期邀请"
 			break
-		}
-		if !in.AllowAllPorts {
-			missingPort := false
-			for _, existing := range s.db.Services {
-				if existing.Owner == in.Name && !slices.Contains(in.Ports, existing.Port) {
-					missingPort = true
-					break
-				}
-			}
-			if missingPort {
-				statusCode, errMsg = 409, "请保留已配置服务的端口，或先删除对应服务"
-				break
-			}
 		}
 		usedHandles := map[string]bool{}
 		for acctName, acct := range s.db.Accounts {
@@ -1512,21 +1816,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				handle = uniqueHandle(contract.SanitizeHandle(in.Name), usedHandles)
 			}
 		}
-		ports := slices.Clone(in.Ports)
-		if in.AllowAllPorts {
-			ports = nil
-		} else {
-			slices.Sort(ports)
-			ports = slices.Compact(ports)
-		}
 		code := random(24)
 		d := s.next()
 		d.Accounts[in.Name] = account{
 			Profile: contract.User{
 				Name:          in.Name,
 				Handle:        handle,
-				Ports:         ports,
-				AllowAllPorts: in.AllowAllPorts,
+				AllowAllPorts: true,
 				Expires:       now + 86400,
 			},
 			Invitation: digest(code),
@@ -1535,6 +1831,48 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		txBaseVer = s.stateVer
 		hasTxCandidate = true
 		payload = map[string]string{"code": code, "handle": handle}
+
+	case "reset-password":
+		targetAcct, exists := s.db.Accounts[in.Name]
+		if !exists {
+			statusCode, errMsg = 404, "成员不存在"
+			break
+		}
+		wasActive := targetAcct.Profile.Expires == 0
+		code := random(24)
+		expires := now + 86400
+		d := s.next()
+		targetAcct.Profile.AllowAllPorts = true
+		targetAcct.Profile.Ports = nil
+		targetAcct.Profile.Expires = expires
+		targetAcct.Salt = ""
+		targetAcct.Hash = ""
+		targetAcct.Invitation = digest(code)
+		d.Accounts[in.Name] = targetAcct
+		for devID, dev := range d.Devices {
+			if dev.User == in.Name {
+				delete(d.Devices, devID)
+			}
+		}
+		// Immediately sever all active sessions, devices, leases, visitors, and Web connections
+		// while preserving all configured services and subdomains.
+		k, cn := s.severUserLocked(in.Name)
+		disconnect = append(disconnect, k...)
+		cancels = append(cancels, cn...)
+		label := "重置密码  " + in.Name
+		if !wasActive {
+			label = "重发邀请  " + in.Name
+		}
+		emergSnap, emergVer = s.stageStateLocked(d, label)
+		hasEmergSnap = true
+		emergSaveErrCode = contract.CodeStoppedNotPersisted
+		emergSaveErrMsg = "原会话已立即断开，但重置码持久化写入失败，请重试"
+		payload = map[string]any{
+			"code":    code,
+			"handle":  targetAcct.Profile.Handle,
+			"expires": expires,
+			"reset":   wasActive,
+		}
 
 	case "revoke":
 		if _, exists := s.db.Accounts[in.Name]; !exists {
@@ -1554,39 +1892,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		// Immediately sever all active sessions, devices, leases, visitors, and Web connections.
-		for id, v := range s.db.Services {
-			if v.Owner == in.Name {
-				k, cn := s.disconnectLeaseLocked(id)
-				disconnect = append(disconnect, k...)
-				cancels = append(cancels, cn...)
-			}
-		}
-		for devID, dev := range s.db.Devices {
-			if dev.User == in.Name {
-				k, cn := s.disconnectDeviceLocked(devID)
-				disconnect = append(disconnect, k...)
-				cancels = append(cancels, cn...)
-			}
-		}
-		for k, v := range s.sessions {
-			if v.User == in.Name {
-				delete(s.sessions, k)
-			}
-		}
-		for k, as := range s.appSessions {
-			if as.User == in.Name {
-				delete(s.appSessions, k)
-			}
-		}
-		for gid, vg := range s.visitors {
-			if vg.User == in.Name {
-				delete(s.visitors, gid)
-				disconnect = append(disconnect, "visitor:"+gid)
-			}
-		}
-		cancels = append(cancels, s.collectCancelsLocked(func(ar activeRequest) bool {
-			return ar.User == in.Name
-		})...)
+		k, cn := s.severUserLocked(in.Name)
+		disconnect = append(disconnect, k...)
+		cancels = append(cancels, cn...)
 		emergSnap, emergVer = s.stageStateLocked(d, "撤销成员  "+in.Name)
 		hasEmergSnap = true
 		emergSaveErrCode = contract.CodeStoppedNotPersisted
@@ -1602,8 +1910,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			statusCode, errCode, errMsg = 403, contract.CodeReauthRequired, "后台设备会话修改配置需要重新验证密码"
 			break
 		}
-		if !me.AllowAllPorts && !slices.Contains(me.Ports, in.Port) {
-			statusCode, errCode, errMsg = 403, contract.CodePortNotAllowed, "该端口未经授权"
+		if in.Port < 1 || in.Port > 65535 {
+			statusCode, errMsg = 400, "端口应为 1 至 65535"
 			break
 		}
 		proto := in.Protocol
@@ -1691,8 +1999,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		if in.Port != 0 {
-			if !me.AllowAllPorts && !slices.Contains(me.Ports, in.Port) {
-				statusCode, errCode, errMsg = 403, contract.CodePortNotAllowed, "该端口未经授权"
+			if in.Port < 1 || in.Port > 65535 {
+				statusCode, errMsg = 400, "端口应为 1 至 65535"
 				break
 			}
 			service.Port = in.Port
@@ -1786,10 +2094,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if service.Owner != name {
 			statusCode, errMsg = 403, "服务未授权"
-			break
-		}
-		if !me.AllowAllPorts && !slices.Contains(me.Ports, service.Port) {
-			statusCode, errCode, errMsg = 403, contract.CodePortNotAllowed, "该端口未经授权"
 			break
 		}
 		if in.Port != 0 && in.Port != service.Port {

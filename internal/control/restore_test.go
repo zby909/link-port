@@ -56,7 +56,7 @@ func TestOneTimeImportAndLegacyMigration(t *testing.T) {
 	call("restore", "", roster, 401)
 	call("restore", "other", roster, 403)
 	delete(s.sessions, digest("other"))
-	roster.Services[0].Port = 9000
+	roster.Services[0].Port = 70000
 	call("restore", "operator", roster, 400)
 	roster.Services[0] = svc
 	call("restore", "operator", roster, 200)
@@ -70,8 +70,8 @@ func TestOneTimeImportAndLegacyMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	acct := s.db.Accounts[addr]
-	if acct.Profile.Handle != "fixture" {
-		t.Fatalf("expected auto handle fixture, got %q", acct.Profile.Handle)
+	if acct.Profile.Handle != "fixture" || !acct.Profile.AllowAllPorts || len(acct.Profile.Ports) != 0 {
+		t.Fatalf("expected auto handle fixture and AllowAllPorts=true, got %+v", acct.Profile)
 	}
 	saved := s.db.Services[svc.ID]
 	view := s.serviceViewLocked(saved, time.Now().Unix())

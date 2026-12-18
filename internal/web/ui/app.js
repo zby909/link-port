@@ -32,11 +32,11 @@ const dialog = $("dialog");
 if (desktop) {
   document.querySelector(".mode").textContent = "桌面端 · 后台托盘客户端";
   $("exit").hidden = false;
-  $("buildVersion").textContent = "LinkPort 3.2.0 桌面端";
+  $("buildVersion").textContent = "LinkPort 3.2.1 桌面端";
   $("authenticate").textContent = "登录桌面端 ↗";
   $("username").placeholder = "受邀成员邮箱";
   $("loginhelp").textContent =
-    "使用受邀邮箱和密码登录。首次使用请点击「接受邀请」。桌面端只转发本机 127.0.0.1 端口。";
+    "使用受邀邮箱和密码登录。首次使用或忘记密码请点击「接受邀请 / 重置密码」。桌面端只转发本机 127.0.0.1 端口。";
 } else if (ssoHost) {
   $("ssoBanner").hidden = false;
   $("ssoBanner").textContent =
@@ -80,6 +80,7 @@ async function api(path, body = {}) {
       path !== "login" &&
       path !== "device/elevate" &&
       path !== "local" &&
+      path !== "password" &&
       path !== "update/check" &&
       path !== "update/install"
     ) {
@@ -114,6 +115,7 @@ function signedOut() {
   $("issuedCode").textContent = "";
   status = null;
   $("who").textContent = "";
+  $("changePwd").hidden = true;
   $("logout").hidden = true;
   $("panel").hidden = true;
   $("welcome").hidden = false;
@@ -135,10 +137,10 @@ function tabAuth(isNew) {
   $("signin").classList.toggle("on", !activate);
   $("codelabel").hidden = !activate;
   $("code").required = activate;
-  $("passlabel").textContent = activate ? "设置密码" : "密码";
+  $("passlabel").textContent = activate ? "设置新密码" : "密码";
   $("password").autocomplete = activate ? "new-password" : "current-password";
   $("authenticate").textContent = activate
-    ? "激活并登录 ↗"
+    ? "设置密码并登录 ↗"
     : desktop
       ? "登录桌面端 ↗"
       : "进入控制台 ↗";
@@ -194,6 +196,32 @@ form("reauthForm", async (obj) => {
     await reload();
   }
 });
+
+form("passwordForm", async (obj) => {
+  if (obj.newPassword !== obj.confirmPassword) {
+    throw new Error("两次输入的新密码不一致");
+  }
+  if (obj.newPassword === obj.password) {
+    throw new Error("新密码不能与当前密码相同");
+  }
+  const res = await api("password", {
+    password: obj.password,
+    newPassword: obj.newPassword,
+    revokeOthers: $("pwdRevokeOthers").checked,
+  });
+  dialog.close();
+  const extra = [];
+  if (res.revokedSessions) extra.push(`退出其他 ${res.revokedSessions} 个会话`);
+  if (res.revokedDevices) extra.push(`解绑其他 ${res.revokedDevices} 台设备`);
+  message(extra.length ? `密码已修改（已${extra.join("、")}）` : "密码已修改");
+  await reload();
+});
+
+$("changePwd").onclick = () => {
+  $("passwordForm").reset();
+  $("pwdRevokeOthers").checked = true;
+  modal("passwordForm", "修改登录密码");
+};
 
 $("logout").onclick = async () => {
   try {
@@ -451,21 +479,6 @@ function updateDomainPreview() {
     "/";
 }
 
-function populatePortControl(selectWrap, inputWrap, selectEl, inputEl, currentPort) {
-  const allowAll = Boolean(status?.me?.allowAllPorts);
-  selectWrap.hidden = allowAll;
-  inputWrap.hidden = !allowAll;
-  inputEl.required = allowAll;
-  selectEl.required = !allowAll;
-  if (allowAll) {
-    inputEl.value = currentPort ? String(currentPort) : "";
-  } else {
-    const ports = status?.me?.ports || [];
-    selectEl.replaceChildren(...ports.map((p) => new Option(String(p), String(p))));
-    if (currentPort && ports.includes(currentPort)) selectEl.value = String(currentPort);
-  }
-}
-
 function renderDeskBar() {
   if (!desktop) {
     $("deskBar").hidden = true;
@@ -518,6 +531,7 @@ function renderDeskBar() {
 function renderOfflineDesktopPanel(errMsg) {
   $("welcome").hidden = true;
   $("panel").hidden = false;
+  $("changePwd").hidden = true;
   $("logout").hidden = !localState.authenticated && !localState.deviceBound;
   $("who").textContent = localState.user || "本机桌面端";
   $("kicker").textContent = "DESKTOP · OFFLINE";
@@ -568,6 +582,7 @@ function show(data, local) {
   $("who").textContent = admin
     ? "管理员"
     : data.me.name + (data.me.handle ? " (@" + data.me.handle + ")" : "");
+  $("changePwd").hidden = admin;
   $("logout").hidden = false;
   $("welcome").hidden = true;
   $("panel").hidden = false;
@@ -586,7 +601,7 @@ function show(data, local) {
   const onlineCount = services.filter((s) => s.online).length;
   $("summary").textContent = admin
     ? `${members.length} 个成员 · ${services.length} 项服务（${onlineCount} 项在线） · ${devices.length} 台设备 · 域名规则 ${data.domain.prefix}<用户名>-<名称>${data.domain.suffix}.${data.domain.base}`
-    : `用户名标识 @${data.me.handle || "-"} · 允许端口：${data.me.allowAllPorts ? "本机 127.0.0.1 任意端口" : (data.me.ports || []).join("、")}`;
+    : `用户名标识 @${data.me.handle || "-"} · 仅转发本机 127.0.0.1 端口（1–65535）`;
   $("add").textContent = admin ? "＋ 邀请成员" : "＋ 添加服务";
   $("downloads").hidden = desktop;
   $("advice").textContent = admin
@@ -623,17 +638,32 @@ function show(data, local) {
 
   if (admin && mode === "members") {
     for (const m of members) {
-      const phase = m.expires
-        ? m.expires * 1000 > Date.now()
+      const isActive = !m.expires;
+      const phase = isActive
+        ? "已激活"
+        : m.expires * 1000 > Date.now()
           ? "待激活"
-          : "已过期"
-        : "已激活";
-      const portText = m.allowAllPorts
-        ? "允许本机任意端口 (127.0.0.1)"
-        : "允许端口 " + (m.ports || []).join("、");
-      const { buttons } = row(list, m.name, `短用户名 @${m.handle || "-"} · ${portText}`, [
-        { text: phase, cls: m.expires ? "idle" : "" },
-      ]);
+          : "已过期";
+      const svcCount = services.filter((s) => s.owner === m.name).length;
+      const { buttons } = row(
+        list,
+        m.name,
+        `短用户名 @${m.handle || "-"} · ${svcCount} 项服务`,
+        [{ text: phase, cls: m.expires ? "idle" : "" }],
+      );
+      button(buttons, isActive ? "重置密码" : "重发邀请码", async () => {
+        const tip = isActive
+          ? `为 ${m.name} 生成一次性密码重置码？\n\n该成员当前所有会话、已绑定设备和活跃隧道会立即下线，但已配置的服务与独立域名会完整保留。`
+          : `为 ${m.name} 重新生成一次性邀请码？（旧邀请码将立即失效）`;
+        if (!confirm(tip)) return;
+        const res = await api("reset-password", { name: m.name });
+        $("issuedDesc").textContent = res.reset
+          ? "重置码仅显示一次，24 小时内有效。原会话与设备已立即下线，已配置的服务与域名完整保留。请发给对方在登录页「接受邀请 / 重置密码」中重新设置密码。"
+          : "邀请码仅显示一次，24 小时内有效。请通过私密渠道发给受邀人，对方在登录页「接受邀请 / 重置密码」中设置密码。";
+        $("issuedMeta").textContent = `成员邮箱：${m.name} · 短用户名：@${res.handle || m.handle || "-"}`;
+        $("issuedCode").textContent = res.code;
+        modal("issued", res.reset ? "一次性重置码已生成" : "一次性邀请码已重新生成");
+      });
       button(
         buttons,
         "撤销",
@@ -818,13 +848,7 @@ function show(data, local) {
         editingService = s;
         $("editTarget").textContent =
           `${s.alias}（${isHTTP ? s.domain || "Web" : "TCP"}）`;
-        populatePortControl(
-          $("editPortSelectWrap"),
-          $("editPortInputWrap"),
-          $("editPortSelect"),
-          $("editPortInput"),
-          s.port,
-        );
+        $("editPortInput").value = s.port ? String(s.port) : "";
         $("editRewriteWrap").hidden = !isHTTP;
         $("editRewrite").checked = Boolean(s.rewriteLocal);
         $("editShared").checked = Boolean(s.shared);
@@ -896,7 +920,7 @@ async function reload() {
 
 function modal(id, title) {
   $("toast").hidden = true;
-  for (const n of ["issued", "invite", "service", "editService", "connectTcp", "reauthForm"])
+  for (const n of ["issued", "invite", "service", "editService", "connectTcp", "reauthForm", "passwordForm"])
     $(n).hidden = n !== id;
   $("caption").textContent = title;
   if (!dialog.open) dialog.showModal();
@@ -904,9 +928,6 @@ function modal(id, title) {
 
 $("add").onclick = () => {
   if (status.me.name === "admin") {
-    $("inviteAllPorts").checked = false;
-    $("invitePortsWrap").hidden = false;
-    $("invitePorts").required = true;
     modal("invite", "邀请成员");
     return;
   }
@@ -914,21 +935,9 @@ $("add").onclick = () => {
   $("svcProtocol").value = "http";
   $("svcRewrite").checked = true;
   $("svcShared").checked = false;
-  populatePortControl(
-    $("svcPortSelectWrap"),
-    $("svcPortInputWrap"),
-    $("svcPortSelect"),
-    $("svcPortInput"),
-    0,
-  );
+  $("svcPortInput").value = "";
   updateDomainPreview();
   modal("service", "添加本机隧道服务");
-};
-
-$("inviteAllPorts").onchange = () => {
-  const all = $("inviteAllPorts").checked;
-  $("invitePortsWrap").hidden = all;
-  $("invitePorts").required = !all;
 };
 
 $("svcAlias").oninput = updateDomainPreview;
@@ -951,29 +960,20 @@ dialog.onclose = () => {
   $("editService").reset();
   $("connectTcp").reset();
   $("reauthForm").reset();
+  $("passwordForm").reset();
 };
 
 form("invite", async (obj) => {
-  const allowAllPorts = $("inviteAllPorts").checked;
   const payload = {
     name: obj.name,
     handle: (obj.handle || "").trim().toLowerCase(),
-    allowAllPorts,
   };
-  if (!allowAllPorts) {
-    const ports = (obj.ports || "")
-      .trim()
-      .split(/[,，\s]+/)
-      .filter(Boolean)
-      .map(Number);
-    if (!ports.length || !ports.every((p) => Number.isInteger(p) && p > 0 && p <= 65535))
-      throw new Error("请填写有效的本机端口（1 至 65535）");
-    payload.ports = ports;
-  }
   const { code, handle } = await api("invite", payload);
+  $("issuedDesc").textContent =
+    "邀请码仅显示一次，24 小时内有效。请通过私密渠道发给受邀人，对方在登录页「接受邀请 / 重置密码」中设置密码。";
   $("issuedMeta").textContent = `成员邮箱：${obj.name} · 分配短用户名：@${handle}`;
   $("issuedCode").textContent = code;
-  modal("issued", "邀请已生成");
+  modal("issued", "一次性邀请码已生成");
   mode = "members";
   await reload();
 });
@@ -981,9 +981,7 @@ form("invite", async (obj) => {
 $("copyinvite").onclick = () => copy($("issuedCode").textContent);
 
 form("service", async (obj) => {
-  const port = status.me.allowAllPorts
-    ? Number($("svcPortInput").value)
-    : Number($("svcPortSelect").value);
+  const port = Number($("svcPortInput").value);
   if (!Number.isInteger(port) || port < 1 || port > 65535)
     throw new Error("请填写 1 至 65535 的本机端口");
   const payload = {
@@ -1007,9 +1005,7 @@ form("service", async (obj) => {
 
 form("editService", async () => {
   if (!editingService) return;
-  const port = status.me.allowAllPorts
-    ? Number($("editPortInput").value)
-    : Number($("editPortSelect").value);
+  const port = Number($("editPortInput").value);
   const payload = {
     id: editingService.id,
     port,

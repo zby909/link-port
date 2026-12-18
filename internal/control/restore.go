@@ -127,9 +127,6 @@ func initialRoster(in contract.Roster, now int64) (state, error) {
 		if !contract.ValidEmail(m.Name) || m.Expires != 0 {
 			return state{}, invalid
 		}
-		if !m.AllowAllPorts && (len(m.Ports) < 1 || len(m.Ports) > 32) {
-			return state{}, invalid
-		}
 		if _, exists := d.Accounts[m.Name]; exists {
 			return state{}, invalid
 		}
@@ -139,17 +136,8 @@ func initialRoster(in contract.Roster, now int64) (state, error) {
 			return state{}, invalid
 		}
 		usedHashes[hash] = true
-		for _, port := range m.Ports {
-			if port < 1 || port > 65535 {
-				return state{}, invalid
-			}
-		}
-		if m.AllowAllPorts {
-			m.Ports = nil
-		} else {
-			slices.Sort(m.Ports)
-			m.Ports = slices.Compact(m.Ports)
-		}
+		m.AllowAllPorts = true
+		m.Ports = nil
 		handle := strings.ToLower(strings.TrimSpace(m.Handle))
 		if handle == "" {
 			handle = uniqueHandle(contract.SanitizeHandle(m.Name), usedHandles)
@@ -163,15 +151,14 @@ func initialRoster(in contract.Roster, now int64) (state, error) {
 		aliases[m.Name] = map[string]bool{}
 	}
 	for _, v := range in.Services {
-		a, found := d.Accounts[v.Owner]
+		_, found := d.Accounts[v.Owner]
 		_, duplicate := d.Services[v.ID]
 		byName := aliases[v.Owner]
 		if !contract.ValidProtocol(v.Protocol) {
 			return state{}, invalid
 		}
 		v, _ = normalizeLegacyService(v)
-		portOK := a.Profile.AllowAllPorts || slices.Contains(a.Profile.Ports, v.Port)
-		if !found || duplicate || !v.Valid() || len(byName) >= 24 || byName[v.Alias] || !portOK {
+		if !found || duplicate || !v.Valid() || len(byName) >= 24 || byName[v.Alias] {
 			return state{}, invalid
 		}
 		byName[v.Alias] = true

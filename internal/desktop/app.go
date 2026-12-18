@@ -2375,6 +2375,13 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "device/elevate":
 		data, code = a.forwardPortal(r.Context(), "device/elevate", contract.Input{Password: in.Password}, false)
 
+	case "password":
+		data, code = a.forwardPortal(r.Context(), "password", contract.Input{
+			Password:     in.Password,
+			NewPassword:  in.NewPassword,
+			RevokeOthers: in.RevokeOthers,
+		}, false)
+
 	case "stop":
 		a.mu.Lock()
 		a.svcGen[in.ID]++

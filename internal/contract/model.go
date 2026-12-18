@@ -43,6 +43,7 @@ const (
 	CodeReauthRequired      = "REAUTH_REQUIRED"
 	CodeStoppedNotPersisted = "STOPPED_NOT_PERSISTED"
 	CodeRateLimited         = "RATE_LIMITED"
+	CodeInvalidPassword     = "INVALID_PASSWORD"
 )
 
 var (
@@ -58,6 +59,8 @@ type Input struct {
 	Name            string `json:"name,omitempty"`
 	Handle          string `json:"handle,omitempty"`
 	Password        string `json:"password,omitempty"`
+	NewPassword     string `json:"newPassword,omitempty"`
+	RevokeOthers    *bool  `json:"revokeOthers,omitempty"`
 	Code            string `json:"code,omitempty"`
 	Ports           []int  `json:"ports,omitempty"`
 	AllowAllPorts   bool   `json:"allowAllPorts,omitempty"`
