@@ -1,4 +1,4 @@
-// Package tunnel embeds official frps and frpc services for LinkPort 3.1.
+// Package tunnel embeds official frps and frpc services for LinkPort.
 package tunnel
 
 import (
@@ -94,6 +94,32 @@ const (
 type chainedReadCloser struct {
 	io.Reader
 	io.Closer
+}
+
+type releaseOnCloseReadCloser struct {
+	io.ReadCloser
+	release func()
+	once    sync.Once
+}
+
+func (r *releaseOnCloseReadCloser) done() {
+	if r.release != nil {
+		r.once.Do(r.release)
+	}
+}
+
+func (r *releaseOnCloseReadCloser) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if err != nil {
+		r.done()
+	}
+	return n, err
+}
+
+func (r *releaseOnCloseReadCloser) Close() error {
+	err := r.ReadCloser.Close()
+	r.done()
+	return err
 }
 
 type trackedConn struct {
@@ -520,6 +546,11 @@ func (s *Server) ServeVhost(w http.ResponseWriter, r *http.Request, opts VhostOp
 	if opts.StripCookieName != "" {
 		stripCookie(clone.Header, opts.StripCookieName)
 	}
+	for _, reserved := range opts.ReservedCookies {
+		if reserved != "" && reserved != opts.StripCookieName {
+			stripCookie(clone.Header, reserved)
+		}
+	}
 	s.vhostProxy.ServeHTTP(w, clone)
 }
 
@@ -529,15 +560,24 @@ func modifyVhostResponse(res *http.Response) error {
 		return nil
 	}
 
-	// 1. Capture upstream cache directives BEFORE enforcing private cache policy,
-	// and protect authenticated private subdomain responses from shared CDN caches
-	// and upstream Clear-Site-Data / reserved cookie tampering.
+	// 1. Capture internal compression marker and upstream cache directives BEFORE
+	// enforcing private cache policy, and protect authenticated private subdomain
+	// responses from shared CDN caches and upstream Clear-Site-Data / reserved cookie tampering.
+	internalCompressed := res.Header.Get(internalCompressedHeader) == "1"
+	res.Header.Del(internalCompressedHeader)
 	origCC := res.Header.Values("Cache-Control")
 	hasNoTransform := hasHeaderToken(origCC, "no-transform")
 	hasNoStore := hasHeaderToken(origCC, "no-store")
 	if res.StatusCode != http.StatusSwitchingProtocols {
 		if canPrivateRevalidate(res, hasNoStore) {
-			setPrivateCacheControl(res.Header, "private, no-cache")
+			cc := "private, no-cache"
+			if hasNoTransform {
+				cc += ", no-transform"
+			}
+			setPrivateCacheControl(res.Header, cc)
+			appendVary(res.Header, "Cookie")
+		} else if hasNoTransform {
+			setPrivateCacheControl(res.Header, "private, no-store, no-transform")
 		} else {
 			forcePrivateNoStore(res.Header)
 		}
@@ -602,16 +642,47 @@ func modifyVhostResponse(res *http.Response) error {
 	if enc != "" && enc != "identity" && enc != "gzip" {
 		return nil
 	}
+	if res.ContentLength > maxRewriteHTML {
+		return nil
+	}
+	// Bypass unknown-length streaming HTML (uncompressed, explicit identity, or
+	// upstream-streaming gzip SSR) so first-byte flushing is never stalled waiting
+	// for EOF. Known-length HTML compressed by our own http_gzip plugin carries
+	// internalCompressedHeader (stripped above) and remains eligible for rewriting.
+	if res.ContentLength < 0 && !(enc == "gzip" && internalCompressed) {
+		return nil
+	}
 
 	// Non-blocking concurrency budget acquired BEFORE buffering body to protect
-	// small containers (256 MiB) from HTML burst OOM.
+	// small containers (256 MiB) from HTML burst OOM. Ownership is transferred to
+	// releaseOnCloseReadCloser on return so the slot is held until the downstream
+	// reader finishes reading or closes the buffered response body.
+	var (
+		semOnce     sync.Once
+		releaseSem  func()
+		transferred bool
+	)
 	if meta.htmlSem != nil {
 		select {
 		case meta.htmlSem <- struct{}{}:
-			defer func() { <-meta.htmlSem }()
+			releaseSem = func() {
+				semOnce.Do(func() { <-meta.htmlSem })
+			}
+			defer func() {
+				if !transferred {
+					releaseSem()
+				}
+			}()
 		default:
 			return nil
 		}
+	}
+	wrapBody := func(rc io.ReadCloser) io.ReadCloser {
+		if releaseSem == nil {
+			return rc
+		}
+		transferred = true
+		return &releaseOnCloseReadCloser{ReadCloser: rc, release: releaseSem}
 	}
 
 	origBody := res.Body
@@ -620,10 +691,10 @@ func modifyVhostResponse(res *http.Response) error {
 		return err
 	}
 	if len(prefix) > maxRewriteHTML {
-		res.Body = &chainedReadCloser{
+		res.Body = wrapBody(&chainedReadCloser{
 			Reader: io.MultiReader(bytes.NewReader(prefix), origBody),
 			Closer: origBody,
-		}
+		})
 		return nil
 	}
 	_ = origBody.Close()
@@ -633,13 +704,13 @@ func modifyVhostResponse(res *http.Response) error {
 	if enc == "gzip" {
 		gz, err := gzip.NewReader(bytes.NewReader(prefix))
 		if err != nil {
-			res.Body = io.NopCloser(bytes.NewReader(prefix))
+			res.Body = wrapBody(io.NopCloser(bytes.NewReader(prefix)))
 			return nil
 		}
 		plain, err := io.ReadAll(io.LimitReader(gz, maxRewriteHTML+1))
 		_ = gz.Close()
 		if err != nil || len(plain) > maxRewriteHTML {
-			res.Body = io.NopCloser(bytes.NewReader(prefix))
+			res.Body = wrapBody(io.NopCloser(bytes.NewReader(prefix)))
 			return nil
 		}
 		rawHTML = plain
@@ -651,7 +722,7 @@ func modifyVhostResponse(res *http.Response) error {
 		res.Header.Set("ETag", tagETag(etag))
 	}
 	if changed || decompressed {
-		res.Body = io.NopCloser(bytes.NewReader(rewritten))
+		res.Body = wrapBody(io.NopCloser(bytes.NewReader(rewritten)))
 		res.ContentLength = int64(len(rewritten))
 		res.Header.Set("Content-Length", strconv.Itoa(len(rewritten)))
 		res.Header.Del("Content-Encoding")
@@ -659,7 +730,7 @@ func modifyVhostResponse(res *http.Response) error {
 		res.Header.Del("Content-MD5")
 		return nil
 	}
-	res.Body = io.NopCloser(bytes.NewReader(prefix))
+	res.Body = wrapBody(io.NopCloser(bytes.NewReader(prefix)))
 	return nil
 }
 

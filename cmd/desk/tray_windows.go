@@ -24,32 +24,32 @@ var (
 	gdi32    = windows.NewLazySystemDLL("gdi32.dll")
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
-	procGetModuleHandleW     = kernel32.NewProc("GetModuleHandleW")
-	procRegisterClassExW     = user32.NewProc("RegisterClassExW")
-	procCreateWindowExW      = user32.NewProc("CreateWindowExW")
-	procDestroyWindow        = user32.NewProc("DestroyWindow")
-	procDefWindowProcW       = user32.NewProc("DefWindowProcW")
-	procGetMessageW          = user32.NewProc("GetMessageW")
-	procTranslateMessage     = user32.NewProc("TranslateMessage")
-	procDispatchMessageW     = user32.NewProc("DispatchMessageW")
-	procPostMessageW         = user32.NewProc("PostMessageW")
-	procPostQuitMessage      = user32.NewProc("PostQuitMessage")
-	procRegisterWindowMsgW   = user32.NewProc("RegisterWindowMessageW")
-	procCreatePopupMenu      = user32.NewProc("CreatePopupMenu")
-	procAppendMenuW          = user32.NewProc("AppendMenuW")
-	procDestroyMenu          = user32.NewProc("DestroyMenu")
-	procTrackPopupMenu       = user32.NewProc("TrackPopupMenu")
-	procSetForegroundWindow  = user32.NewProc("SetForegroundWindow")
-	procGetCursorPos         = user32.NewProc("GetCursorPos")
-	procGetSystemMetrics     = user32.NewProc("GetSystemMetrics")
-	procCreateIconIndirect   = user32.NewProc("CreateIconIndirect")
-	procDestroyIcon          = user32.NewProc("DestroyIcon")
-	procMessageBoxW          = user32.NewProc("MessageBoxW")
-	procShellNotifyIconW     = shell32.NewProc("Shell_NotifyIconW")
-	procShellExecuteW        = shell32.NewProc("ShellExecuteW")
-	procCreateDIBSection     = gdi32.NewProc("CreateDIBSection")
-	procCreateBitmap         = gdi32.NewProc("CreateBitmap")
-	procDeleteObject         = gdi32.NewProc("DeleteObject")
+	procGetModuleHandleW    = kernel32.NewProc("GetModuleHandleW")
+	procRegisterClassExW    = user32.NewProc("RegisterClassExW")
+	procCreateWindowExW     = user32.NewProc("CreateWindowExW")
+	procDestroyWindow       = user32.NewProc("DestroyWindow")
+	procDefWindowProcW      = user32.NewProc("DefWindowProcW")
+	procGetMessageW         = user32.NewProc("GetMessageW")
+	procTranslateMessage    = user32.NewProc("TranslateMessage")
+	procDispatchMessageW    = user32.NewProc("DispatchMessageW")
+	procPostMessageW        = user32.NewProc("PostMessageW")
+	procPostQuitMessage     = user32.NewProc("PostQuitMessage")
+	procRegisterWindowMsgW  = user32.NewProc("RegisterWindowMessageW")
+	procCreatePopupMenu     = user32.NewProc("CreatePopupMenu")
+	procAppendMenuW         = user32.NewProc("AppendMenuW")
+	procDestroyMenu         = user32.NewProc("DestroyMenu")
+	procTrackPopupMenu      = user32.NewProc("TrackPopupMenu")
+	procSetForegroundWindow = user32.NewProc("SetForegroundWindow")
+	procGetCursorPos        = user32.NewProc("GetCursorPos")
+	procGetSystemMetrics    = user32.NewProc("GetSystemMetrics")
+	procCreateIconIndirect  = user32.NewProc("CreateIconIndirect")
+	procDestroyIcon         = user32.NewProc("DestroyIcon")
+	procMessageBoxW         = user32.NewProc("MessageBoxW")
+	procShellNotifyIconW    = shell32.NewProc("Shell_NotifyIconW")
+	procShellExecuteW       = shell32.NewProc("ShellExecuteW")
+	procCreateDIBSection    = gdi32.NewProc("CreateDIBSection")
+	procCreateBitmap        = gdi32.NewProc("CreateBitmap")
+	procDeleteObject        = gdi32.NewProc("DeleteObject")
 )
 
 const (
@@ -188,14 +188,16 @@ type iconInfo struct {
 }
 
 type winTray struct {
+	ctx            context.Context
 	app            *desktop.App
 	host           string
 	autostart      desktop.AutostartController
-	hwnd           windows.Handle
 	taskbarCreated uint32
 	icons          map[desktop.TrayColor]windows.Handle
 
 	mu            sync.Mutex
+	hwnd          windows.Handle
+	openRequested bool
 	summary       desktop.Summary
 	lastOpenClick time.Time
 	iconAdded     bool
@@ -224,11 +226,12 @@ func openShellTarget(target string) {
 	_, _, _ = procShellExecuteW.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(tgt)), 0, 0, 1)
 }
 
-func runPlatform(ctx context.Context, cancel context.CancelFunc, app *desktop.App, host string, autostart desktop.AutostartController, openInitial bool) error {
+func runPlatform(ctx context.Context, cancel context.CancelFunc, app *desktop.App, host string, autostart desktop.AutostartController, openInitial bool, onReady func()) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
 	tray := &winTray{
+		ctx:       ctx,
 		app:       app,
 		host:      host,
 		autostart: autostart,
@@ -302,21 +305,42 @@ func runPlatform(ctx context.Context, cancel context.CancelFunc, app *desktop.Ap
 	if hwnd == 0 {
 		return fmt.Errorf("create tray window: %w", err)
 	}
-	tray.hwnd = windows.Handle(hwnd)
+	winHandle := windows.Handle(hwnd)
+	tray.mu.Lock()
+	tray.hwnd = winHandle
+	queuedOpen := tray.openRequested
+	tray.openRequested = false
+	tray.mu.Unlock()
 	defer func() {
-		tray.removeIcon()
+		activeTrayMu.Lock()
+		if activeTray == tray {
+			activeTray = nil
+		}
+		activeTrayMu.Unlock()
+		tray.removeIcon(winHandle)
+		tray.mu.Lock()
+		tray.hwnd = 0
+		tray.mu.Unlock()
 		_, _, _ = procDestroyWindow.Call(hwnd)
 	}()
 
 	tray.addIconWithRetry()
+	if onReady != nil {
+		onReady()
+	}
 
 	// Bridge context cancellation (e.g. Web UI "exit" or signal) into Win32 message loop.
 	go func() {
 		<-ctx.Done()
-		_, _, _ = procPostMessageW.Call(hwnd, wmTrayQuit, 0, 0)
+		tray.mu.Lock()
+		h := tray.hwnd
+		tray.mu.Unlock()
+		if h != 0 {
+			_, _, _ = procPostMessageW.Call(uintptr(h), wmTrayQuit, 0, 0)
+		}
 	}()
 
-	if openInitial {
+	if openInitial || queuedOpen {
 		tray.openConsole()
 	}
 
@@ -359,20 +383,23 @@ func requestTrayOpenConsole() {
 	}
 	t.mu.Lock()
 	hwnd := t.hwnd
+	if hwnd == 0 {
+		t.openRequested = true
+	}
 	t.mu.Unlock()
 	if hwnd != 0 {
 		_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmTrayOpenURL, 0, 0)
 	}
 }
 
-func (t *winTray) buildNID(s desktop.Summary) notifyIconDataW {
+func (t *winTray) buildNID(hwnd windows.Handle, s desktop.Summary) notifyIconDataW {
 	icon := t.icons[s.Color]
 	if icon == 0 {
 		icon = t.icons[desktop.TrayGray]
 	}
 	nid := notifyIconDataW{
 		cbSize:           uint32(unsafe.Sizeof(notifyIconDataW{})),
-		hWnd:             t.hwnd,
+		hWnd:             hwnd,
 		uID:              1,
 		uFlags:           nifMessage | nifIcon | nifTip,
 		uCallbackMessage: wmTrayCallback,
@@ -393,9 +420,13 @@ func (t *winTray) buildNID(s desktop.Summary) notifyIconDataW {
 
 func (t *winTray) addIconWithRetry() {
 	t.mu.Lock()
+	hwnd := t.hwnd
 	s := t.summary
 	t.mu.Unlock()
-	nid := t.buildNID(s)
+	if hwnd == 0 {
+		return
+	}
+	nid := t.buildNID(hwnd, s)
 	for i := 0; i < 5; i++ {
 		if r, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid))); r != 0 {
 			t.mu.Lock()
@@ -409,10 +440,14 @@ func (t *winTray) addIconWithRetry() {
 
 func (t *winTray) updateIcon() {
 	t.mu.Lock()
+	hwnd := t.hwnd
 	s := t.summary
 	added := t.iconAdded
 	t.mu.Unlock()
-	nid := t.buildNID(s)
+	if hwnd == 0 {
+		return
+	}
+	nid := t.buildNID(hwnd, s)
 	if !added {
 		t.addIconWithRetry()
 		return
@@ -422,10 +457,13 @@ func (t *winTray) updateIcon() {
 	}
 }
 
-func (t *winTray) removeIcon() {
+func (t *winTray) removeIcon(hwnd windows.Handle) {
+	if hwnd == 0 {
+		return
+	}
 	nid := notifyIconDataW{
 		cbSize: uint32(unsafe.Sizeof(notifyIconDataW{})),
-		hWnd:   t.hwnd,
+		hWnd:   hwnd,
 		uID:    1,
 	}
 	_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
@@ -491,19 +529,25 @@ func (t *winTray) showContextMenu() {
 	}
 	appendMenuItem(menu, mfString, cmdExit, "退出 LinkPort")
 
+	t.mu.Lock()
+	hwnd := t.hwnd
+	t.mu.Unlock()
+	if hwnd == 0 {
+		return
+	}
 	var pt winPoint
 	_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
-	_, _, _ = procSetForegroundWindow.Call(uintptr(t.hwnd))
+	_, _, _ = procSetForegroundWindow.Call(uintptr(hwnd))
 	cmd, _, _ := procTrackPopupMenu.Call(
 		menu,
 		tpmRightButton|tpmBottomAlign|tpmReturnCmd,
 		uintptr(pt.X),
 		uintptr(pt.Y),
 		0,
-		uintptr(t.hwnd),
+		uintptr(hwnd),
 		0,
 	)
-	_, _, _ = procPostMessageW.Call(uintptr(t.hwnd), wmNull, 0, 0)
+	_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmNull, 0, 0)
 
 	switch uint32(cmd) {
 	case cmdOpen:
@@ -529,7 +573,7 @@ func (t *winTray) showContextMenu() {
 	case cmdCheckUpdate:
 		go t.handleCheckUpdate()
 	case cmdLogout:
-		go t.app.Logout(context.Background())
+		go t.app.Logout(t.ctx)
 	case cmdExit:
 		_, _, _ = procPostQuitMessage.Call(0)
 	}
@@ -541,8 +585,18 @@ func (t *winTray) handleCheckUpdate() {
 	}
 	defer t.updateBusy.Store(false)
 
-	st := t.app.CheckUpdate(context.Background(), true)
+	ctx := t.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	st := t.app.CheckUpdate(ctx, true)
+	if ctx.Err() != nil {
+		return
+	}
 	switch {
+	case st.State == "checking":
+		showMessageBox("LinkPort 检查更新", "正在检查更新，请稍候...", mbOK|mbIconInfo)
+		return
 	case st.State == "downloading" || st.State == "restarting":
 		showMessageBox("LinkPort 检查更新", "更新正在后台进行中，完成后会自动重启。", mbOK|mbIconInfo)
 		return
@@ -564,13 +618,31 @@ func (t *winTray) handleCheckUpdate() {
 
 	sizeMB := float64(st.Size) / (1024 * 1024)
 	prompt := fmt.Sprintf("发现新版本 %s（当前 %s，约 %.1f MB）。\n\n是否立即下载、校验 SHA-256 并自动重启更新？\n更新期间隧道会短暂断开数秒，重启后自动恢复。", st.LatestVersion, st.CurrentVersion, sizeMB)
-	if showMessageBox("LinkPort 发现新版本", prompt, mbYesNo|mbIconInfo) != idYes {
+	if showMessageBox("LinkPort 发现新版本", prompt, mbYesNo|mbIconInfo) != idYes || ctx.Err() != nil {
 		return
 	}
-	if err := t.app.RunUpdate(context.Background(), false); err != nil {
+	if _, err := t.app.StartUpdateWithExpect(false, st.LatestVersion, st.SHA256); err != nil {
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			return
+		}
 		fallback := fmt.Sprintf("%s\n\n是否改为打开控制台手动下载新版？", err.Error())
 		if showMessageBox("LinkPort 更新失败", fallback, mbYesNo|mbIconWarning) == idYes && st.DownloadURL != "" {
 			openShellTarget(st.DownloadURL)
+		}
+		return
+	}
+	if done := t.app.WaitUpdate(); done != nil {
+		var err error
+		select {
+		case err = <-done:
+		case <-ctx.Done():
+			return
+		}
+		if err != nil && !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+			fallback := fmt.Sprintf("%s\n\n是否改为打开控制台手动下载新版？", err.Error())
+			if showMessageBox("LinkPort 更新失败", fallback, mbYesNo|mbIconWarning) == idYes && st.DownloadURL != "" {
+				openShellTarget(st.DownloadURL)
+			}
 		}
 	}
 }
@@ -739,5 +811,3 @@ func isLPGlyph(u, v float64) bool {
 	}
 	return false
 }
-
-var errPlatformNotWindows = errors.New("windows platform")

@@ -166,6 +166,12 @@ code {
   border-radius: 10px;
   font-size: 14px;
   margin-bottom: 18px;
+  overflow-wrap: anywhere;
+}
+.banner-warn {
+  background: #fdf0ec;
+  border-color: #ebc2b5;
+  color: #8c2718;
 }
 .tabs {
   gap: 24px;
@@ -273,6 +279,9 @@ footer,
 .note {
   margin: 12px 0 0;
 }
+.mt0 {
+  margin-top: 0;
+}
 footer,
 .title,
 .eyebrow {
@@ -351,6 +360,7 @@ footer {
     13px/1.6 "Cascadia Code",
     Consolas,
     monospace;
+  overflow-wrap: anywhere;
 }
 .row + .row {
   border-top: 1px solid var(--line);
@@ -472,6 +482,10 @@ code {
   border-radius: 9px;
   width: max-content;
   max-width: 90vw;
+  overflow-wrap: anywhere;
+}
+#issuedMeta {
+  overflow-wrap: anywhere;
 }
 dialog #toast {
   position: static;
@@ -558,5 +572,14 @@ dialog #toast {
   footer,
   .note {
     font-size: 12px;
+  }
+  input,
+  select {
+    font-size: 16px;
+  }
+  dialog {
+    max-height: 88svh;
+    overflow: auto;
+    padding: 20px;
   }
 }

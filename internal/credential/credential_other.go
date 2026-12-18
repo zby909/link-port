@@ -10,7 +10,7 @@ func NewStore(string) Store {
 	return memoryOnlyStore{}
 }
 
-func (memoryOnlyStore) Supported() bool                      { return false }
-func (memoryOnlyStore) Load() (ProtectedDevice, error)       { return ProtectedDevice{}, ErrNotFound }
-func (memoryOnlyStore) Save(ProtectedDevice) error           { return ErrUnsupported }
-func (memoryOnlyStore) Clear() error                         { return nil }
+func (memoryOnlyStore) Supported() bool                { return false }
+func (memoryOnlyStore) Load() (ProtectedDevice, error) { return ProtectedDevice{}, ErrNotFound }
+func (memoryOnlyStore) Save(ProtectedDevice) error     { return ErrUnsupported }
+func (memoryOnlyStore) Clear() error                   { return nil }

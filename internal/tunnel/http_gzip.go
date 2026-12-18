@@ -26,6 +26,7 @@ import (
 
 const (
 	httpGzipPluginName       = "linkport_http_gzip"
+	internalCompressedHeader = "X-LinkPort-Compressed"
 	minGzipBytes             = 1024
 	httpPublisherPoolCount   = 6
 	clientMuxWriteTimeout    = 30 * time.Second
@@ -228,11 +229,14 @@ func (p *httpGzipPlugin) Close() error {
 
 func wrapGzipHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || IsWebSocketUpgrade(r) || !acceptsGzip(r.Header.Values("Accept-Encoding")) {
+		if r.Method != http.MethodGet || IsWebSocketUpgrade(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
-		gw := &gzipResponseWriter{ResponseWriter: w}
+		gw := &gzipResponseWriter{
+			ResponseWriter: w,
+			acceptsGzip:    acceptsGzip(r.Header.Values("Accept-Encoding")),
+		}
 		completed := false
 		defer func() {
 			gw.finish(completed)
@@ -244,6 +248,7 @@ func wrapGzipHandler(next http.Handler) http.Handler {
 
 type gzipResponseWriter struct {
 	http.ResponseWriter
+	acceptsGzip bool
 	wroteHeader bool
 	gz          *gzip.Writer
 }
@@ -257,18 +262,23 @@ func (w *gzipResponseWriter) WriteHeader(code int) {
 		return
 	}
 	w.wroteHeader = true
-	if code == http.StatusOK && shouldGzipResponse(w.Header()) {
-		h := w.Header()
-		h.Del("Content-Length")
-		h.Del("Content-MD5")
-		h.Set("Content-Encoding", "gzip")
+	h := w.Header()
+	// Strip any upstream-spoofed internal compression marker.
+	h.Del(internalCompressedHeader)
+	if code == http.StatusOK && isCompressibleResponseMIME(h.Get("Content-Type")) {
 		appendVary(h, "Accept-Encoding")
-		if etag := strings.TrimSpace(h.Get("ETag")); etag != "" && !strings.HasPrefix(etag, "W/") {
-			h.Set("ETag", "W/"+etag)
+		if w.acceptsGzip && shouldGzipResponse(h) {
+			h.Del("Content-Length")
+			h.Del("Content-MD5")
+			h.Set("Content-Encoding", "gzip")
+			h.Set(internalCompressedHeader, "1")
+			if etag := strings.TrimSpace(h.Get("ETag")); etag != "" && !strings.HasPrefix(etag, "W/") {
+				h.Set("ETag", "W/"+etag)
+			}
+			gz := gzipWriterPool.Get().(*gzip.Writer)
+			gz.Reset(w.ResponseWriter)
+			w.gz = gz
 		}
-		gz := gzipWriterPool.Get().(*gzip.Writer)
-		gz.Reset(w.ResponseWriter)
-		w.gz = gz
 	}
 	w.ResponseWriter.WriteHeader(code)
 }
@@ -304,6 +314,22 @@ func (w *gzipResponseWriter) finish(completed bool) {
 	w.gz = nil
 }
 
+func isCompressibleResponseMIME(rawCT string) bool {
+	mt, _, err := mime.ParseMediaType(rawCT)
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(mt) {
+	case "text/javascript", "application/javascript", "application/x-javascript",
+		"text/css", "image/svg+xml", "application/wasm",
+		"application/json", "application/manifest+json",
+		"text/html", "text/plain", "application/xml", "text/xml":
+		return true
+	default:
+		return false
+	}
+}
+
 func shouldGzipResponse(h http.Header) bool {
 	if enc := strings.ToLower(strings.TrimSpace(h.Get("Content-Encoding"))); enc != "" && enc != "identity" {
 		return false
@@ -311,7 +337,8 @@ func shouldGzipResponse(h http.Header) bool {
 	if h.Get("Content-Range") != "" || h.Get("Upgrade") != "" {
 		return false
 	}
-	if hasHeaderToken(h.Values("Cache-Control"), "no-transform") {
+	cc := h.Values("Cache-Control")
+	if hasHeaderToken(cc, "no-transform") {
 		return false
 	}
 	mt, _, err := mime.ParseMediaType(h.Get("Content-Type"))
@@ -335,8 +362,12 @@ func shouldGzipResponse(h http.Header) bool {
 		return true
 	case "application/json", "application/manifest+json",
 		"text/html", "text/plain", "application/xml", "text/xml":
-		// Only compress known-length documents/JSON so chunked streams (e.g. NDJSON,
-		// SSR streaming, LLM token responses) are never buffered.
+		// Skip when upstream explicitly marks the dynamic response no-store
+		// (e.g. sensitive secrets / BREACH-sensitive documents), and only
+		// compress known-length bodies so chunked streams flush immediately.
+		if hasHeaderToken(cc, "no-store") {
+			return false
+		}
 		return contentLen >= minGzipBytes
 	default:
 		return false
@@ -372,6 +403,13 @@ func newTunedMuxConnector(ctx context.Context, cfg *v1.ClientCommonConfig) clien
 }
 
 func (c *tunedMuxConnector) Open() error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return errors.New("connector closed")
+	}
+	c.mu.Unlock()
+
 	if err := c.raw.Open(); err != nil {
 		return err
 	}

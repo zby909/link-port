@@ -4,9 +4,9 @@ package desktop
 
 import (
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 type ApprovedPub struct {
@@ -14,6 +14,7 @@ type ApprovedPub struct {
 	Alias           string `json:"alias,omitempty"`
 	Portal          string `json:"portal"`
 	Account         string `json:"account"`
+	InstanceID      string `json:"instanceId,omitempty"`
 	LocalPort       int    `json:"localPort"`
 	Protocol        string `json:"protocol"`
 	Shared          bool   `json:"shared"`
@@ -22,11 +23,12 @@ type ApprovedPub struct {
 }
 
 type ApprovedVisitor struct {
-	ServiceID string `json:"serviceId"`
-	Alias     string `json:"alias,omitempty"`
-	Portal    string `json:"portal"`
-	Account   string `json:"account"`
-	BindPort  int    `json:"bindPort"` // Fixed port > 0 only for auto-restore
+	ServiceID  string `json:"serviceId"`
+	Alias      string `json:"alias,omitempty"`
+	Portal     string `json:"portal"`
+	Account    string `json:"account"`
+	InstanceID string `json:"instanceId,omitempty"`
+	BindPort   int    `json:"bindPort"` // Fixed port > 0 only for auto-restore
 }
 
 type Config struct {
@@ -78,30 +80,51 @@ func loadConfig(path string) Config {
 	return cfg
 }
 
-func saveConfig(path string, cfg Config) error {
-	if path == "" {
+var syncDirHook func(dir string) error
+
+func syncDirPath(dir string) error {
+	if syncDirHook != nil {
+		return syncDirHook(dir)
+	}
+	if runtime.GOOS == "windows" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(cfg, "", "  ")
+	df, err := os.Open(dir)
 	if err != nil {
 		return err
 	}
-	tmp := path + ".new"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	syncErr := df.Sync()
+	closeErr := df.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+"-*.tmp")
 	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+	}
+	if err := f.Chmod(perm); err != nil {
+		cleanup()
 		return err
 	}
 	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
+		cleanup()
 		return err
 	}
 	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
+		cleanup()
 		return err
 	}
 	if err := f.Close(); err != nil {
@@ -109,9 +132,21 @@ func saveConfig(path string, cfg Config) error {
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
-	return nil
+	return syncDirPath(dir)
+}
+
+func saveConfig(path string, cfg Config) error {
+	if path == "" {
+		return nil
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data, 0600)
 }
 
 func (c Config) Clone() Config {
@@ -131,5 +166,3 @@ func (c Config) Clone() Config {
 	}
 	return out
 }
-
-var errNoDataDir = errors.New("data directory not configured")

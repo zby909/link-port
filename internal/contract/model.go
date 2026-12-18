@@ -27,15 +27,16 @@ const (
 
 // Structured API error codes shared between control plane and desktop supervisor.
 const (
-	CodeSessionExpired      = "SESSION_EXPIRED"
-	CodeDeviceRevoked       = "DEVICE_REVOKED"
-	CodeDeviceExpired       = "DEVICE_EXPIRED"
-	CodeMemberRevoked       = "MEMBER_REVOKED"
-	CodeAdminStopped        = "ADMIN_STOPPED"
-	CodeUserStopped         = "USER_STOPPED"
-	CodeLeaseExpired        = "LEASE_EXPIRED"
-	CodeLeaseConflict       = "LEASE_CONFLICT"
-	CodeServiceDeleted      = "SERVICE_DELETED"
+	CodeSessionExpired = "SESSION_EXPIRED"
+	CodeDeviceRevoked  = "DEVICE_REVOKED"
+	CodeDeviceExpired  = "DEVICE_EXPIRED"
+	CodeMemberRevoked  = "MEMBER_REVOKED"
+	CodeAdminStopped   = "ADMIN_STOPPED"
+	CodeUserStopped    = "USER_STOPPED"
+	CodeLeaseExpired   = "LEASE_EXPIRED"
+	CodeLeaseConflict  = "LEASE_CONFLICT"
+	CodeServiceDeleted = "SERVICE_DELETED"
+	// Deprecated: kept for wire compatibility with pre-3.2.1 clients; all loopback ports 1..65535 are allowed.
 	CodePortNotAllowed      = "PORT_NOT_ALLOWED"
 	CodeConfigChanged       = "CONFIG_CHANGED"
 	CodeTxConflict          = "TX_CONFLICT"
@@ -56,12 +57,13 @@ var (
 )
 
 type Input struct {
-	Name            string `json:"name,omitempty"`
-	Handle          string `json:"handle,omitempty"`
-	Password        string `json:"password,omitempty"`
-	NewPassword     string `json:"newPassword,omitempty"`
-	RevokeOthers    *bool  `json:"revokeOthers,omitempty"`
-	Code            string `json:"code,omitempty"`
+	Name         string `json:"name,omitempty"`
+	Handle       string `json:"handle,omitempty"`
+	Password     string `json:"password,omitempty"`
+	NewPassword  string `json:"newPassword,omitempty"`
+	RevokeOthers *bool  `json:"revokeOthers,omitempty"`
+	Code         string `json:"code,omitempty"`
+	// Deprecated: kept for wire compatibility; ignored on invite/update.
 	Ports           []int  `json:"ports,omitempty"`
 	AllowAllPorts   bool   `json:"allowAllPorts,omitempty"`
 	Alias           string `json:"alias,omitempty"`
@@ -78,19 +80,23 @@ type Input struct {
 	RememberDevice  *bool  `json:"rememberDevice,omitempty"`
 	Auto            bool   `json:"auto,omitempty"`
 	AutoStart       *bool  `json:"autoStart,omitempty"`
+	Scope           string `json:"scope,omitempty"` // "pub" or "visitor" for desktop autostart toggle
 	ControlRevision uint64 `json:"controlRevision,omitempty"`
 	RequestID       string `json:"requestId,omitempty"`
 	Ticket          string `json:"ticket,omitempty"`
 	LaunchOnStartup *bool  `json:"launchOnStartup,omitempty"`
 	StartMinimized  *bool  `json:"startMinimized,omitempty"`
+	ExpectedVersion string `json:"expectedVersion,omitempty"`
+	ExpectedSHA256  string `json:"expectedSha256,omitempty"`
 }
 
 type User struct {
-	Name          string `json:"name"`
-	Handle        string `json:"handle,omitempty"`
-	Ports         []int  `json:"ports"`
-	AllowAllPorts bool   `json:"allowAllPorts,omitempty"`
-	Expires       int64  `json:"expires,omitempty"`
+	Name   string `json:"name"`
+	Handle string `json:"handle,omitempty"`
+	// Deprecated: kept for wire compatibility; members may use all loopback ports 1..65535.
+	Ports         []int `json:"ports"`
+	AllowAllPorts bool  `json:"allowAllPorts,omitempty"`
+	Expires       int64 `json:"expires,omitempty"`
 }
 
 type Device struct {
@@ -253,15 +259,18 @@ type DomainPolicy struct {
 }
 
 type Status struct {
-	Me            User         `json:"me"`
-	Members       []User       `json:"members"`
-	Services      []Service    `json:"services"`
-	Devices       []Device     `json:"devices,omitempty"`
-	History       []string     `json:"history"`
-	Domain        DomainPolicy `json:"domain"`
-	SessionKind   string       `json:"sessionKind,omitempty"`
-	DeviceID      string       `json:"deviceId,omitempty"`
-	ElevatedUntil int64        `json:"elevatedUntil,omitempty"`
+	InstanceID          string       `json:"instanceId,omitempty"`
+	AllowLegacyInstance bool         `json:"allowLegacyInstance,omitempty"`
+	PersistWarning      string       `json:"persistWarning,omitempty"`
+	Me                  User         `json:"me"`
+	Members             []User       `json:"members"`
+	Services            []Service    `json:"services"`
+	Devices             []Device     `json:"devices,omitempty"`
+	History             []string     `json:"history"`
+	Domain              DomainPolicy `json:"domain"`
+	SessionKind         string       `json:"sessionKind,omitempty"`
+	DeviceID            string       `json:"deviceId,omitempty"`
+	ElevatedUntil       int64        `json:"elevatedUntil,omitempty"`
 }
 
 // Grant is issued to the publishing desktop client when claiming a service.

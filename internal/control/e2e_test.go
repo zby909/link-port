@@ -24,14 +24,14 @@ import (
 )
 
 // TestEndToEndFRPHTTPAndTCP exercises the real embedded frps + frpc data plane:
-// 1. Native Host dynamic subdomain routing (as provided by upgraded StackNest)
-// 2. Mandatory SSO login bridge -> per-subdomain __Host-lp-app cookie -> cookie stripping
-// 3. Full-stack HTTP methods (GET/PUT/DELETE/POST), strict CSRF/WebSocket Origin guard
-//    BEFORE reaching localApp, Cache-Control: private, no-store, Set-Cookie sanitization,
-//    206 HTML passthrough, and streaming SSE instant cancellation on revoke
-// 4. Shared pure TCP (STCP over WebSocket) via linkport_loopback Visitor Plugin:
-//    multi-member isolation (revoking Bob severs Bob immediately without touching Alice),
-//    fixed-port bind conflict error, and admin stop severing Alice's open TCP socket
+//  1. Native Host dynamic subdomain routing (as provided by upgraded StackNest)
+//  2. Mandatory SSO login bridge -> per-subdomain __Host-lp-app cookie -> cookie stripping
+//  3. Full-stack HTTP methods (GET/PUT/DELETE/POST), strict CSRF/WebSocket Origin guard
+//     BEFORE reaching localApp, Cache-Control: private, no-store, Set-Cookie sanitization,
+//     206 HTML passthrough, and streaming SSE instant cancellation on revoke
+//  4. Shared pure TCP (STCP over WebSocket) via linkport_loopback Visitor Plugin:
+//     multi-member isolation (revoking Bob severs Bob immediately without touching Alice),
+//     fixed-port bind conflict error, and admin stop severing Alice's open TCP socket
 func TestEndToEndFRPHTTPAndTCP(t *testing.T) {
 	const adminKey = "super-secret-admin-key-987654321"
 	const memberPass = "member-password-123456"

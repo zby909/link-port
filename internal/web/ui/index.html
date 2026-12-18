@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>LinkPort 3.2.1 · 私有 FRP 隧道网关</title>
+    <title>LinkPort {{VERSION}} · 私有 FRP 隧道网关</title>
     <link rel="stylesheet" href="/style.css" />
     <script defer src="/app.js"></script>
   </head>
@@ -30,7 +30,7 @@
     <main>
       <section id="welcome" hidden>
         <article class="intro">
-          <small>LINKPORT 3.2.1 &nbsp; / &nbsp; PRIVATE FRP GATEWAY</small>
+          <small>LINKPORT {{VERSION}} &nbsp; / &nbsp; PRIVATE FRP GATEWAY</small>
           <h1>随处访问<br />本机服务。</h1>
           <svg
             class="route"
@@ -133,6 +133,7 @@
           <button id="add" class="primary">＋ 添加服务</button>
         </div>
         <p id="summary"></p>
+        <div id="persistBanner" class="banner banner-warn" hidden></div>
         <div id="deskBar" class="desk-bar" hidden>
           <div id="deskBarInfo" class="note"></div>
           <div class="actions">
@@ -278,7 +279,7 @@
         </form>
 
         <form id="reauthForm" hidden>
-          <p class="note" style="margin-top: 0">
+          <p class="note mt0">
             当前处于后台设备登录状态。修改服务配置或恢复已暂停的服务需要重新验证一次密码（验证通过后 15 分钟内免重输，不影响正在运行的隧道）。
           </p>
           <label
@@ -333,7 +334,7 @@
             ><input type="checkbox" id="pwdRevokeOthers" checked />
             同时退出其他浏览器并解绑其他已登录设备（推荐）</label
           >
-          <p class="note" style="margin-top: 0">
+          <p class="note mt0">
             修改后将保留当前登录状态；若在桌面端修改，本机正在运行的隧道不受影响。
           </p>
           <button class="primary fill">确认修改密码</button>
@@ -342,7 +343,7 @@
       <div role="status" id="toast" hidden></div>
     </main>
     <footer>
-      <span id="buildVersion">LinkPort &nbsp; 3.2.1</span
+      <span id="buildVersion">LinkPort &nbsp; {{VERSION}}</span
       ><span>FRP 隧道 · 托盘常驻 · 邀请制 · 统一登录隔离</span>
     </footer>
   </body>

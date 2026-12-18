@@ -709,7 +709,7 @@ func StartVisitor(opts VisitorOptions) (*Handle, error) {
 	defer timer.Stop()
 	select {
 	case ev := <-initialCh:
-		if ev.kind == visitorEventError || ev.err != nil {
+		if ev.kind != visitorEventStarted || ev.err != nil {
 			h.Stop()
 			if ev.err != nil {
 				return nil, ev.err
@@ -717,10 +717,12 @@ func StartVisitor(opts VisitorOptions) (*Handle, error) {
 			return nil, errors.New("本地映射监听失败")
 		}
 		h.mu.Lock()
-		h.status.BindAddr = ev.addr
-		h.status.Online = true
-		h.status.Phase = "已映射"
-		h.status.Error = ""
+		if h.status.Running && !h.stopReq {
+			h.status.BindAddr = ev.addr
+			h.status.Online = true
+			h.status.Phase = "已映射"
+			h.status.Error = ""
+		}
 		h.mu.Unlock()
 		return h, nil
 	case <-h.done:

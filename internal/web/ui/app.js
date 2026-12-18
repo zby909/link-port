@@ -10,6 +10,7 @@ if (hasTicket) {
   history.replaceState(null, "", "/");
 }
 
+const APP_VERSION = "{{VERSION}}";
 let deskSecret = desktop ? sessionStorage.getItem("lp_desk") || "" : "";
 const query = new URLSearchParams(location.search);
 const ssoHost = !desktop ? (query.get("auth_host") || "").trim() : "";
@@ -25,14 +26,20 @@ let status = null,
   editingService = null,
   connectingService = null,
   pendingReauthAction = null,
-  updatePollTimer = null;
+  updatePollTimer = null,
+  updatePollActive = false,
+  sawRestarting = false,
+  authEpoch = 0,
+  dialogEpoch = 0,
+  disposed = false,
+  toastIsSecret = false;
 
 const dialog = $("dialog");
 
 if (desktop) {
   document.querySelector(".mode").textContent = "桌面端 · 后台托盘客户端";
   $("exit").hidden = false;
-  $("buildVersion").textContent = "LinkPort 3.2.1 桌面端";
+  $("buildVersion").textContent = "LinkPort " + APP_VERSION + " 桌面端";
   $("authenticate").textContent = "登录桌面端 ↗";
   $("username").placeholder = "受邀成员邮箱";
   $("loginhelp").textContent =
@@ -43,13 +50,49 @@ if (desktop) {
     "正在访问独立域名 " + ssoHost + "，请先登录有权限的 LinkPort 成员账号。";
 }
 
-function message(text) {
+function clearToast() {
+  clearTimeout(notice);
+  notice = null;
+  toastIsSecret = false;
+  const bar = $("toast");
+  if (bar) {
+    bar.hidden = true;
+    bar.textContent = "";
+  }
+}
+
+function message(text, isSecret = false) {
+  if (disposed) return;
   const bar = $("toast");
   (dialog.open ? dialog : document.querySelector("main")).append(bar);
   bar.hidden = false;
   bar.textContent = text;
+  toastIsSecret = Boolean(isSecret);
   clearTimeout(notice);
-  notice = setTimeout(() => (bar.hidden = true), 5200);
+  notice = setTimeout(() => {
+    toastIsSecret = false;
+    bar.hidden = true;
+    if (isSecret) bar.textContent = "";
+  }, 5200);
+}
+
+function stopUpdatePoll() {
+  updatePollActive = false;
+  if (updatePollTimer) {
+    clearTimeout(updatePollTimer);
+    updatePollTimer = null;
+  }
+}
+
+function disposeUI(text) {
+  disposed = true;
+  authEpoch++;
+  dialogEpoch++;
+  clearInterval(timer);
+  stopUpdatePoll();
+  clearToast();
+  if (dialog && dialog.open) dialog.close();
+  document.body.textContent = text;
 }
 
 async function rawFetch(path, body = {}, extraHeaders = {}) {
@@ -69,6 +112,7 @@ async function rawFetch(path, body = {}, extraHeaders = {}) {
 }
 
 async function api(path, body = {}) {
+  const reqEpoch = authEpoch;
   const { response, data } = await rawFetch(
     path,
     body,
@@ -76,6 +120,8 @@ async function api(path, body = {}) {
   );
   if (!response.ok) {
     if (
+      !disposed &&
+      reqEpoch === authEpoch &&
       response.status === 401 &&
       path !== "login" &&
       path !== "device/elevate" &&
@@ -86,7 +132,11 @@ async function api(path, body = {}) {
     ) {
       signedOut();
     }
-    throw Object.assign(new Error(data.error || "请求失败"), {
+    const fallbackErr =
+      desktop && response.status === 403 && !data.code
+        ? "当前控制台标签页会话已失效，请从任务栏托盘重新打开控制台（或重启终端链接）"
+        : "请求失败";
+    throw Object.assign(new Error(data.error || fallbackErr), {
       code: response.status,
       apiCode: data.code || "",
     });
@@ -111,8 +161,14 @@ async function withReauth(fn) {
 }
 
 function signedOut() {
-  dialog.close();
+  if (disposed) return;
+  authEpoch++;
+  sawRestarting = false;
+  stopUpdatePoll();
+  if (toastIsSecret) clearToast();
+  if (dialog.open) dialog.close();
   $("issuedCode").textContent = "";
+  $("persistBanner").hidden = true;
   status = null;
   $("who").textContent = "";
   $("changePwd").hidden = true;
@@ -171,7 +227,9 @@ form("auth", async (input) => {
       throw new Error("请在公网管理控制台使用管理员账号");
     input.rememberDevice = $("rememberDevice").checked;
   }
+  const epoch = authEpoch;
   await api("login", input);
+  if (disposed || epoch !== authEpoch) return;
   if (ssoHost) {
     location.replace(
       "/auth/bridge?host=" +
@@ -186,11 +244,14 @@ form("auth", async (input) => {
 });
 
 form("reauthForm", async (obj) => {
+  const aEpoch = authEpoch;
+  const dEpoch = dialogEpoch;
   await api("device/elevate", { password: obj.password });
-  dialog.close();
-  message("身份验证成功（15 分钟内免重输）");
+  if (disposed || aEpoch !== authEpoch || dEpoch !== dialogEpoch) return;
   const action = pendingReauthAction;
   pendingReauthAction = null;
+  dialog.close();
+  message("身份验证成功（15 分钟内免重输）");
   if (action) {
     await action();
     await reload();
@@ -204,11 +265,14 @@ form("passwordForm", async (obj) => {
   if (obj.newPassword === obj.password) {
     throw new Error("新密码不能与当前密码相同");
   }
+  const aEpoch = authEpoch;
+  const dEpoch = dialogEpoch;
   const res = await api("password", {
     password: obj.password,
     newPassword: obj.newPassword,
     revokeOthers: $("pwdRevokeOthers").checked,
   });
+  if (disposed || aEpoch !== authEpoch || dEpoch !== dialogEpoch) return;
   dialog.close();
   const extra = [];
   if (res.revokedSessions) extra.push(`退出其他 ${res.revokedSessions} 个会话`);
@@ -228,9 +292,14 @@ $("logout").onclick = async () => {
     if (desktop && localState.deviceBound) {
       if (!confirm("退出登录将停止全部隧道并解绑本机后台挂机设备，确认继续？")) return;
     }
-    await api("logout");
+    const res = await api("logout");
+    if (desktop && res && res.token) {
+      deskSecret = res.token;
+      sessionStorage.setItem("lp_desk", deskSecret);
+    }
     signedOut();
     tabAuth(false);
+    if (res && res.warning) message(res.warning);
   } catch (e) {
     message(e.message);
   }
@@ -242,8 +311,7 @@ $("exit").onclick = async () => {
       return;
     }
     await api("exit");
-    document.body.textContent = "LinkPort 桌面端已彻底退出，所有隧道已安全释放。可以关闭此窗口。";
-    clearInterval(timer);
+    disposeUI("LinkPort 桌面端已彻底退出，所有隧道已安全释放。可以关闭此窗口。");
   } catch (e) {
     message(e.message);
   }
@@ -286,38 +354,68 @@ $("launchOnStartup").onchange = async () => {
 };
 
 function showRestartingNotice(version) {
-  clearInterval(timer);
-  clearInterval(updatePollTimer);
-  updatePollTimer = null;
-  document.body.textContent =
+  sawRestarting = true;
+  disposeUI(
     "正在安装 LinkPort " +
-    (version || "新版") +
-    " 并自动重启，完成后将自动打开新窗口。你可以关闭此页面。";
+      (version || "新版") +
+      " 并自动重启，完成后将自动打开新窗口。你可以关闭此页面。",
+  );
 }
 
 function startUpdatePoll(version) {
-  if (updatePollTimer) return;
-  updatePollTimer = setInterval(async () => {
+  if (updatePollActive || disposed) return;
+  updatePollActive = true;
+  const epoch = authEpoch;
+  const tick = async () => {
+    updatePollTimer = null;
+    if (!updatePollActive || disposed || epoch !== authEpoch) {
+      stopUpdatePoll();
+      return;
+    }
     try {
       const snap = await api("local");
+      if (!updatePollActive || disposed || epoch !== authEpoch) {
+        stopUpdatePoll();
+        return;
+      }
       localState = snap;
       renderDeskBar();
       const u = snap.update || {};
       if (u.state === "restarting") {
+        sawRestarting = true;
         showRestartingNotice(u.latestVersion || version);
-      } else if (u.state === "error") {
-        clearInterval(updatePollTimer);
-        updatePollTimer = null;
-        message(u.error || "更新失败，请重试");
-      } else if (u.state !== "downloading") {
-        clearInterval(updatePollTimer);
-        updatePollTimer = null;
+        return;
       }
-    } catch {
-      // During the final swap, the old local HTTP server exits cleanly.
-      showRestartingNotice(version);
+      if (u.state === "error") {
+        stopUpdatePoll();
+        message(u.error || "更新失败，请重试");
+        return;
+      }
+      if (u.state !== "downloading") {
+        stopUpdatePoll();
+        return;
+      }
+      updatePollTimer = setTimeout(tick, 1000);
+    } catch (e) {
+      if (!updatePollActive || disposed || epoch !== authEpoch) {
+        stopUpdatePoll();
+        return;
+      }
+      if (sawRestarting) {
+        showRestartingNotice(version);
+        return;
+      }
+      if (!e || !e.code) {
+        disposeUI(
+          "与本机桌面端断开连接；若正在安装更新并重启，新窗口将自动打开，否则请从任务栏托盘重新打开。",
+        );
+        return;
+      }
+      stopUpdatePoll();
+      message(e.message || "查询更新进度失败，请稍后重试");
     }
-  }, 1000);
+  };
+  updatePollTimer = setTimeout(tick, 1000);
 }
 
 async function beginUpdateInstall(u) {
@@ -328,6 +426,8 @@ async function beginUpdateInstall(u) {
     }
     return;
   }
+  const btnU = $("btnUpdate");
+  if (btnU) btnU.disabled = true;
   const sizeText = u.size ? "，约 " + (u.size / (1024 * 1024)).toFixed(1) + " MB" : "";
   if (
     !confirm(
@@ -339,16 +439,32 @@ async function beginUpdateInstall(u) {
         "）。\n\n是否立即下载、校验 SHA-256 并自动重启更新？更新期间隧道会短暂断开数秒，重启后自动恢复。",
     )
   ) {
+    renderDeskBar();
     return;
   }
-  const st = await api("update/install");
-  localState.update = st;
-  renderDeskBar();
-  if (st.state === "restarting") {
-    showRestartingNotice(st.latestVersion || u.latestVersion);
-  } else {
-    message("已开始后台下载 LinkPort " + u.latestVersion + "...");
-    startUpdatePoll(u.latestVersion);
+  const epoch = authEpoch;
+  if (btnU) {
+    btnU.disabled = true;
+    btnU.textContent = "准备更新...";
+  }
+  try {
+    const st = await api("update/install", {
+      expectedVersion: u.latestVersion || "",
+      expectedSha256: u.sha256 || "",
+    });
+    if (disposed || epoch !== authEpoch) return;
+    localState.update = st;
+    renderDeskBar();
+    if (st.state === "restarting") {
+      sawRestarting = true;
+      showRestartingNotice(st.latestVersion || u.latestVersion);
+    } else {
+      message("已开始后台下载 LinkPort " + u.latestVersion + "...");
+      startUpdatePoll(u.latestVersion);
+    }
+  } catch (e) {
+    renderDeskBar();
+    throw e;
   }
 }
 
@@ -361,7 +477,9 @@ $("btnUpdate").onclick = async () => {
     }
     $("btnUpdate").disabled = true;
     $("btnUpdate").textContent = "检查中...";
+    const epoch = authEpoch;
     const st = await api("update/check");
+    if (disposed || epoch !== authEpoch) return;
     localState.update = st;
     renderDeskBar();
     if (st.available) {
@@ -424,6 +542,16 @@ async function copy(value) {
     message("已复制：" + value);
   } catch {
     message("请手动复制：" + value);
+  }
+}
+
+async function copySecret(value) {
+  if (!value) return;
+  try {
+    await navigator.clipboard.writeText(value);
+    message("一次性码已复制到剪贴板", true);
+  } catch {
+    message("自动复制失败，请手动选中上方一次性码复制", true);
   }
 }
 
@@ -610,6 +738,10 @@ function show(data, local) {
       ? "提示：关闭本网页不会关闭隧道，LinkPort 会持续在任务栏托盘安静挂机；下次双击程序或点击右下角托盘图标即可重新打开本页。"
       : "在公司电脑运行 LinkPort 桌面端启动 Web / TCP 隧道（支持任务栏托盘常驻、自动重连与一键更新）。Web 独立域名可直接在手机浏览器打开（强制统一账号登录）。";
 
+  $("persistBanner").hidden = !data.persistWarning;
+  if (data.persistWarning) {
+    $("persistBanner").textContent = data.persistWarning;
+  }
   renderDeskBar();
 
   if (admin) {
@@ -656,7 +788,9 @@ function show(data, local) {
           ? `为 ${m.name} 生成一次性密码重置码？\n\n该成员当前所有会话、已绑定设备和活跃隧道会立即下线，但已配置的服务与独立域名会完整保留。`
           : `为 ${m.name} 重新生成一次性邀请码？（旧邀请码将立即失效）`;
         if (!confirm(tip)) return;
+        const aEpoch = authEpoch;
         const res = await api("reset-password", { name: m.name });
+        if (disposed || aEpoch !== authEpoch) return;
         $("issuedDesc").textContent = res.reset
           ? "重置码仅显示一次，24 小时内有效。原会话与设备已立即下线，已配置的服务与域名完整保留。请发给对方在登录页「接受邀请 / 重置密码」中重新设置密码。"
           : "邀请码仅显示一次，24 小时内有效。请通过私密渠道发给受邀人，对方在登录页「接受邀请 / 重置密码」中设置密码。";
@@ -734,7 +868,15 @@ function show(data, local) {
         const line = element("div", "本机连接地址：" + vis.bindAddr, "entryLink");
         info.append(line);
         button(buttons, "复制地址", () => copy(vis.bindAddr));
-        button(buttons, "断开映射", () => api("disconnect", { id: s.id }), "danger");
+        button(
+          buttons,
+          "断开映射",
+          async () => {
+            const res = await api("disconnect", { id: s.id });
+            if (res && res.warning) message(res.warning);
+          },
+          "danger",
+        );
       } else if (desktop && s.online) {
         button(
           buttons,
@@ -813,7 +955,7 @@ function show(data, local) {
     if (s.active || pub?.running) {
       if (desktop && isOwner && localState.deviceBound) {
         button(buttons, pub?.autoStart ? "取消后台自启" : "加入后台自启", () =>
-          api("autostart", { id: s.id, autoStart: !pub?.autoStart }),
+          api("autostart", { id: s.id, scope: "pub", autoStart: !pub?.autoStart }),
         );
       }
       if (admin || isOwner) {
@@ -836,7 +978,9 @@ function show(data, local) {
             controlRevision: rev,
             autoStart: Boolean(localState.deviceBound),
           });
-          if (res.online) {
+          if (res.warning) {
+            message(res.warning);
+          } else if (res.online) {
             message(isHTTP ? "Web 隧道已上线：" + s.url : "TCP 隧道已上线");
           } else {
             message("已发起连接（" + (res.phase || "正在连接") + "）");
@@ -884,22 +1028,28 @@ function show(data, local) {
 }
 
 async function reload() {
+  if (disposed) return;
   if (refreshing) {
     reloadQueued = true;
     return;
   }
   refreshing = true;
+  const epoch = authEpoch;
   try {
     if (desktop) {
       try {
-        localState = await api("local");
+        const snap = await api("local");
+        if (disposed || epoch !== authEpoch) return;
+        localState = snap;
       } catch {
         // ignore if local desk token invalid
       }
     }
     const data = await api("state");
+    if (disposed || epoch !== authEpoch) return;
     show(data, localState);
   } catch (e) {
+    if (disposed || epoch !== authEpoch) return;
     if (e.code === 401) {
       signedOut();
     } else if (desktop && (localState.authenticated || localState.deviceBound)) {
@@ -911,7 +1061,7 @@ async function reload() {
     }
   } finally {
     refreshing = false;
-    if (reloadQueued) {
+    if (reloadQueued && !disposed) {
       reloadQueued = false;
       void reload();
     }
@@ -919,7 +1069,9 @@ async function reload() {
 }
 
 function modal(id, title) {
-  $("toast").hidden = true;
+  dialogEpoch++;
+  if (toastIsSecret) clearToast();
+  else $("toast").hidden = true;
   for (const n of ["issued", "invite", "service", "editService", "connectTcp", "reauthForm", "passwordForm"])
     $(n).hidden = n !== id;
   $("caption").textContent = title;
@@ -953,6 +1105,9 @@ $("close").onclick = () => {
   dialog.close();
 };
 dialog.onclose = () => {
+  dialogEpoch++;
+  pendingReauthAction = null;
+  if (toastIsSecret) clearToast();
   $("issuedCode").textContent = "";
   $("issuedMeta").textContent = "";
   $("invite").reset();
@@ -964,21 +1119,28 @@ dialog.onclose = () => {
 };
 
 form("invite", async (obj) => {
+  const aEpoch = authEpoch;
+  const dEpoch = dialogEpoch;
   const payload = {
     name: obj.name,
     handle: (obj.handle || "").trim().toLowerCase(),
   };
   const { code, handle } = await api("invite", payload);
-  $("issuedDesc").textContent =
-    "邀请码仅显示一次，24 小时内有效。请通过私密渠道发给受邀人，对方在登录页「接受邀请 / 重置密码」中设置密码。";
-  $("issuedMeta").textContent = `成员邮箱：${obj.name} · 分配短用户名：@${handle}`;
-  $("issuedCode").textContent = code;
-  modal("issued", "一次性邀请码已生成");
+  if (disposed || aEpoch !== authEpoch) return;
   mode = "members";
+  if (dEpoch === dialogEpoch && dialog.open) {
+    $("issuedDesc").textContent =
+      "邀请码仅显示一次，24 小时内有效。请通过私密渠道发给受邀人，对方在登录页「接受邀请 / 重置密码」中设置密码。";
+    $("issuedMeta").textContent = `成员邮箱：${obj.name} · 分配短用户名：@${handle}`;
+    $("issuedCode").textContent = code;
+    modal("issued", "一次性邀请码已生成");
+  } else {
+    message("邀请已生成，但弹窗已关闭；如需查看一次性码请点击「重发邀请码」");
+  }
   await reload();
 });
 
-$("copyinvite").onclick = () => copy($("issuedCode").textContent);
+$("copyinvite").onclick = () => copySecret($("issuedCode").textContent);
 
 form("service", async (obj) => {
   const port = Number($("svcPortInput").value);
@@ -991,8 +1153,10 @@ form("service", async (obj) => {
     rewriteLocal: $("svcRewrite").checked,
     shared: $("svcShared").checked,
   };
+  const aEpoch = authEpoch;
+  const dEpoch = dialogEpoch;
   const created = await withReauth(() => api("create", payload));
-  if (!created) return;
+  if (!created || disposed || aEpoch !== authEpoch || dEpoch !== dialogEpoch) return;
   dialog.close();
   message(
     created.url
@@ -1013,8 +1177,10 @@ form("editService", async () => {
     rewriteLocal: $("editRewrite").checked,
     shared: $("editShared").checked,
   };
+  const aEpoch = authEpoch;
+  const dEpoch = dialogEpoch;
   const ok = await withReauth(() => api("update", payload));
-  if (!ok) return;
+  if (!ok || disposed || aEpoch !== authEpoch || dEpoch !== dialogEpoch) return;
   dialog.close();
   message("配置已更新");
   await reload();
@@ -1026,33 +1192,42 @@ form("connectTcp", async () => {
   const bindPort = raw === "" ? 0 : Number(raw);
   if (!Number.isInteger(bindPort) || bindPort < 0 || bindPort > 65535)
     throw new Error("本机映射端口应为 1 至 65535 或留空");
+  const aEpoch = authEpoch;
+  const dEpoch = dialogEpoch;
   const res = await api("connect", {
     id: connectingService.id,
     bindPort,
     autoStart: bindPort > 0 && $("connectAutoStart").checked,
   });
+  if (disposed || aEpoch !== authEpoch || dEpoch !== dialogEpoch) return;
   dialog.close();
-  message("本地 TCP 映射已就绪：" + res.bindAddr);
+  message(res.warning || "本地 TCP 映射已就绪：" + res.bindAddr);
   await reload();
 });
 
 async function bootstrap() {
   if (desktop && initialTicket) {
-    const { response, data } = await rawFetch("exchange", { ticket: initialTicket });
-    if (!response.ok || !data.token) {
-      document.body.textContent =
-        (data.error || "本机控制台票据无效或已过期") + "。请点击任务栏右下角 LinkPort 托盘图标重新打开控制台。";
+    try {
+      const { response, data } = await rawFetch("exchange", { ticket: initialTicket });
+      if (!response.ok || !data.token) {
+        disposeUI(
+          (data.error || "本机控制台票据无效或已过期") + "。请点击任务栏右下角 LinkPort 托盘图标重新打开控制台。",
+        );
+        return;
+      }
+      deskSecret = data.token;
+      sessionStorage.setItem("lp_desk", deskSecret);
+    } catch {
+      disposeUI("无法连接本机桌面端服务，请重新从任务栏托盘打开控制台。");
       return;
     }
-    deskSecret = data.token;
-    sessionStorage.setItem("lp_desk", deskSecret);
   }
   await reload();
 }
 
 const timer = setInterval(
   () => {
-    if ((status || (desktop && localState.deviceBound)) && !dialog.open) reload();
+    if (!disposed && (status || (desktop && localState.deviceBound)) && !dialog.open) reload();
   },
   desktop ? 4000 : 10000,
 );

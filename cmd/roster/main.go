@@ -140,7 +140,7 @@ func main() {
 		ensure(old.Me.Name == "admin" && len(old.Members) > 0, "unexpected backup")
 		input := contract.Roster{Members: old.Members, Services: old.Services, History: old.History, Invitations: make(map[string]string)}
 		var private strings.Builder
-		fmt.Fprintf(&private, "LinkPort 3.0  重新激活\n\n请仅将对应成员的激活信息私下发给本人。\n打开 %s/ 或新版桌面端，点击「接受邀请」，输入原成员邮箱、下方一次性邀请码，并设置至少 12 位密码。\n邀请码自后台恢复时起 24 小时内有效，用后立即失效。\n\n", base)
+		fmt.Fprintf(&private, "LinkPort %s  重新激活\n\n请仅将对应成员的激活信息私下发给本人。\n打开 %s/ 或新版桌面端，点击「接受邀请 / 重置密码」，输入原成员邮箱、下方一次性邀请码，并设置至少 12 位密码。\n邀请码自后台恢复时起 24 小时内有效，用后立即失效。\n\n", contract.Version, base)
 		for _, m := range input.Members {
 			ensure(m.Expires == 0, "pending member requires separate handling")
 			nonce := make([]byte, 24)
@@ -158,8 +158,6 @@ func main() {
 			v.Domain = ""
 			v.URL = ""
 			v.OwnerHandle = ""
-			v.StopReason = ""
-			v.ControlRevision = 0
 		}
 		putNew(codes, []byte(private.String()))
 		var totals struct{ Members, Services int }

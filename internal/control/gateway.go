@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -307,8 +308,7 @@ func (s *Server) serveSubdomain(w http.ResponseWriter, r *http.Request, domain s
 		if c, err := r.Cookie(appCookieName); err == nil {
 			appHash := digest(c.Value)
 			s.mu.Lock()
-			delete(s.appSessions, appHash)
-			cancels = s.collectCancelsLocked(func(ar activeRequest) bool { return ar.AppSID == appHash })
+			cancels = s.invalidateAppSessionLocked(appHash)
 			s.mu.Unlock()
 		}
 		cancelAll(cancels)
@@ -337,11 +337,13 @@ func (s *Server) serveSubdomain(w http.ResponseWriter, r *http.Request, domain s
 			http.Redirect(w, r, bridge, http.StatusFound)
 			return
 		}
+		var pruneCancels []context.CancelFunc
 		if len(s.appSessions) >= maxAppSessions {
-			s.pruneExpiredAppSessionsLocked(now)
+			pruneCancels = s.pruneExpiredAppSessionsLocked(now)
 		}
 		if len(s.appSessions) >= maxAppSessions {
 			s.mu.Unlock()
+			cancelAll(pruneCancels)
 			writeNoticePage(w, http.StatusTooManyRequests, "会话已满", "当前活跃应用会话过多，请稍后重试。", s.publicBase+"/")
 			return
 		}
@@ -358,6 +360,7 @@ func (s *Server) serveSubdomain(w http.ResponseWriter, r *http.Request, domain s
 			maxAge = 60
 		}
 		s.mu.Unlock()
+		cancelAll(pruneCancels)
 
 		s.setAppCookie(w, appToken, maxAge)
 		http.Redirect(w, r, safeNextPath(tk.Next), http.StatusFound)
@@ -372,8 +375,10 @@ func (s *Server) serveSubdomain(w http.ResponseWriter, r *http.Request, domain s
 	// Atomically verify auth, source policy, and lease status, and register the
 	// active request cancellation handle inside the SAME critical section so a
 	// concurrent revoke/logout/stop can never miss an in-flight WebSocket/SSE.
-	reqCtx, cancel := context.WithCancel(r.Context())
 	var (
+		reqCtx      context.Context
+		cancel      context.CancelFunc
+		dropCancels []context.CancelFunc
 		reqID       uint64
 		registered  bool
 		svc         contract.Service
@@ -392,15 +397,20 @@ func (s *Server) serveSubdomain(w http.ResponseWriter, r *http.Request, domain s
 	svc, found = s.findHTTPServiceByDomainLocked(domain)
 	if found {
 		as, ok := s.appSessions[appHash]
+		var deadlineUnix int64
 		if ok && now < as.Until {
 			sess, sessOK := s.sessions[as.MainSID]
 			if sessOK && now < sess.Until && as.Domain == domain && as.ServiceID == svc.ID && s.canAccessServiceLocked(sess.User, svc) {
 				authed = true
+				deadlineUnix = as.Until
+				if sess.Until < deadlineUnix {
+					deadlineUnix = sess.Until
+				}
 			} else {
-				delete(s.appSessions, appHash)
+				dropCancels = s.invalidateAppSessionLocked(appHash)
 			}
 		} else if ok {
-			delete(s.appSessions, appHash)
+			dropCancels = s.invalidateAppSessionLocked(appHash)
 		}
 		if authed {
 			l = s.leases[svc.ID]
@@ -409,13 +419,14 @@ func (s *Server) serveSubdomain(w http.ResponseWriter, r *http.Request, domain s
 				if len(s.activeReqs) >= maxActiveReqs {
 					tooManyReqs = true
 				} else {
+					reqCtx, cancel = context.WithDeadline(r.Context(), time.Unix(deadlineUnix, 0))
 					s.nextReqID++
 					reqID = s.nextReqID
 					s.activeReqs[reqID] = activeRequest{
 						Cancel:    cancel,
-						MainSID:   s.appSessions[appHash].MainSID,
+						MainSID:   as.MainSID,
 						AppSID:    appHash,
-						User:      s.appSessions[appHash].User,
+						User:      as.User,
 						ServiceID: svc.ID,
 						LeaseID:   l.ID,
 					}
@@ -425,10 +436,9 @@ func (s *Server) serveSubdomain(w http.ResponseWriter, r *http.Request, domain s
 		}
 	}
 	s.mu.Unlock()
+	cancelAll(dropCancels)
 
-	if !registered {
-		cancel()
-	} else {
+	if registered {
 		defer func() {
 			s.unregisterRequest(reqID)
 			cancel()
@@ -533,43 +543,62 @@ func (s *Server) serveDownloads(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	writeDownloadAuthErr := func(code, msg string) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusUnauthorized)
+		if r.Method != http.MethodHead {
+			_, _ = fmt.Fprintf(w, `{"error":%q,"code":%q}`, msg, code)
+		}
+	}
 	cookie, err := r.Cookie(cookieName)
 	if err != nil {
-		http.Error(w, "请登录 LinkPort 后下载", http.StatusUnauthorized)
+		writeDownloadAuthErr(contract.CodeSessionExpired, "请登录 LinkPort 后下载")
 		return
 	}
+	sid := digest(cookie.Value)
 	now := time.Now().Unix()
+	var (
+		authErrCode string
+		authErrMsg  string
+		dropKeys    []string
+		dropCancels []context.CancelFunc
+	)
 	s.mu.Lock()
-	sess, valid := s.sessions[digest(cookie.Value)]
-	if valid && now >= sess.Until {
-		valid = false
+	sess, ok := s.sessions[sid]
+	if !ok || now >= sess.Until {
+		if ok {
+			dropKeys, dropCancels = s.invalidateSessionLocked(sid, true)
+		}
+		authErrCode, authErrMsg = contract.CodeSessionExpired, "请登录 LinkPort 后下载"
+	} else if sess.User != "admin" {
+		// Note: "admin" is a virtual account verified by LINKPORT_ADMIN_SHA256
+		// and does not reside in s.db.Accounts.
+		acct, exists := s.db.Accounts[sess.User]
+		if !exists || acct.Profile.Expires != 0 {
+			dropKeys, dropCancels = s.invalidateSessionLocked(sid, true)
+			authErrCode, authErrMsg = contract.CodeMemberRevoked, "成员账号已失效"
+		} else if sess.DeviceID != "" && !s.deviceAliveLocked(sess.DeviceID, sess.AuthEpoch, sess.User, now) {
+			dropKeys, dropCancels = s.invalidateSessionLocked(sid, true)
+			authErrCode, authErrMsg = contract.CodeDeviceRevoked, "设备授权已失效，请重新登录"
+		}
 	}
 	s.mu.Unlock()
-	if !valid {
-		http.Error(w, "请登录 LinkPort 后下载", http.StatusUnauthorized)
+	cancelAll(dropCancels)
+	s.disconnectKeys(dropKeys)
+	if authErrCode != "" {
+		writeDownloadAuthErr(authErrCode, authErrMsg)
 		return
 	}
-	base := os.Getenv("LINKPORT_DOWNLOADS")
+	overrideDir := strings.TrimSpace(os.Getenv("LINKPORT_DOWNLOADS"))
+	base := overrideDir
 	if base == "" {
 		base = "/downloads"
 	}
 	if isManifest {
-		manifest := contract.UpdateManifest{
-			Version: contract.Version,
-			Assets:  map[string]contract.UpdateAsset{},
-		}
-		for _, a := range knownDownloadAssets {
-			fullPath := filepath.Join(base, a.file)
-			sum, size, err := fileSHA256Cached(fullPath)
-			if err != nil {
-				continue
-			}
-			manifest.Assets[a.platform] = contract.UpdateAsset{
-				File:   a.file,
-				Binary: a.binary,
-				SHA256: sum,
-				Size:   size,
-			}
+		manifest, err := loadOrBuildManifest(base, overrideDir != "")
+		if err != nil {
+			http.Error(w, "更新清单不可用或与服务端版本不匹配", http.StatusInternalServerError)
+			return
 		}
 		body, err := json.Marshal(manifest)
 		if err != nil {
@@ -577,6 +606,7 @@ func (s *Server) serveDownloads(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 		if r.Method == http.MethodHead {
 			w.WriteHeader(http.StatusOK)
 			return
@@ -585,13 +615,86 @@ func (s *Server) serveDownloads(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fullPath := filepath.Join(base, filename)
-	if _, err := os.Stat(fullPath); err != nil {
+	f, err := os.Open(fullPath)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
 		http.NotFound(w, r)
 		return
 	}
 	w.Header().Set("Content-Disposition", "attachment; filename="+filename)
 	w.Header().Set("Content-Type", "application/zip")
-	http.ServeFile(w, r, fullPath)
+	http.ServeContent(w, r, filename, info.ModTime(), f)
+}
+
+func loadOrBuildManifest(base string, allowDynamicFallback bool) (contract.UpdateManifest, error) {
+	manifestPath := filepath.Join(base, "manifest.json")
+	if info, err := os.Stat(manifestPath); err == nil {
+		if !info.Mode().IsRegular() || info.Size() > 64<<10 {
+			return contract.UpdateManifest{}, fmt.Errorf("invalid manifest file")
+		}
+		raw, err := os.ReadFile(manifestPath)
+		if err != nil {
+			return contract.UpdateManifest{}, err
+		}
+		var m contract.UpdateManifest
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return contract.UpdateManifest{}, err
+		}
+		if m.Version != contract.Version {
+			return contract.UpdateManifest{}, fmt.Errorf("manifest version %q != %q", m.Version, contract.Version)
+		}
+		if m.Assets == nil {
+			m.Assets = map[string]contract.UpdateAsset{}
+		}
+		if err := validateStaticManifestAssets(m.Assets); err != nil {
+			return contract.UpdateManifest{}, err
+		}
+		return m, nil
+	} else if !os.IsNotExist(err) || !allowDynamicFallback {
+		return contract.UpdateManifest{}, err
+	}
+
+	manifest := contract.UpdateManifest{
+		Version: contract.Version,
+		Assets:  map[string]contract.UpdateAsset{},
+	}
+	for _, a := range knownDownloadAssets {
+		fullPath := filepath.Join(base, a.file)
+		sum, size, err := fileSHA256Cached(fullPath)
+		if err != nil {
+			continue
+		}
+		manifest.Assets[a.platform] = contract.UpdateAsset{
+			File:   a.file,
+			Binary: a.binary,
+			SHA256: sum,
+			Size:   size,
+		}
+	}
+	return manifest, nil
+}
+
+func validateStaticManifestAssets(assets map[string]contract.UpdateAsset) error {
+	known := make(map[string]struct{ file, binary string }, len(knownDownloadAssets))
+	for _, a := range knownDownloadAssets {
+		known[a.platform] = struct{ file, binary string }{a.file, a.binary}
+	}
+	for plat, asset := range assets {
+		want, ok := known[plat]
+		if !ok || asset.File != want.file || asset.Binary != want.binary || asset.Size <= 0 {
+			return fmt.Errorf("invalid manifest asset for %s", plat)
+		}
+		raw, err := hex.DecodeString(asset.SHA256)
+		if err != nil || len(raw) != 32 || hex.EncodeToString(raw) != asset.SHA256 {
+			return fmt.Errorf("invalid manifest sha256 for %s", plat)
+		}
+	}
+	return nil
 }
 
 func fileSHA256Cached(fullPath string) (string, int64, error) {

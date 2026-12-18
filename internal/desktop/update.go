@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"debug/elf"
+	"debug/pe"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -23,13 +25,17 @@ import (
 const (
 	maxUpdateManifestBytes = 64 << 10  // 64 KiB
 	maxUpdateZipBytes      = 100 << 20 // 100 MiB
+	maxUpdateZipEntries    = 32
 	maxUpdateBinBytes      = 150 << 20 // 150 MiB
 	updateCheckInterval    = 6 * time.Hour
 	updateDownloadTimeout  = 15 * time.Minute
 	updateCheckTimeout     = 15 * time.Second
 )
 
-var updateInitialDelay = 15 * time.Second
+var (
+	updateInitialDelay = 15 * time.Second
+	updateQuitDelay    = 1200 * time.Millisecond
+)
 
 // UpdateStatus describes the desktop updater's current state for the UI and tray.
 type UpdateStatus struct {
@@ -50,12 +56,34 @@ type UpdateStatus struct {
 }
 
 // PendingUpdate records a verified replacement binary staged beside the running
-// executable, ready to be swapped in right after shutdown releases locks.
+// executable, ready to be swapped in right after shutdown stops active work.
 type PendingUpdate struct {
-	Target      string
-	Staged      string
-	Version     string
-	OpenConsole bool
+	TxID          string
+	Target        string
+	Backup        string
+	Staged        string
+	Version       string
+	SHA256        string
+	BinarySHA256  string
+	BinarySize    int64
+	BackupSHA256  string
+	BackupSize    int64
+	TargetInfo    os.FileInfo
+	StagedInfo    os.FileInfo
+	BackupInfo    os.FileInfo
+	VerifySelfExe bool
+	OpenConsole   bool
+
+	runnerLock *updateFileLock
+}
+
+// Close releases the non-inherited per-target runner lock held by the update
+// transaction orchestrator. Safe to call multiple times or on nil.
+func (p *PendingUpdate) Close() {
+	if p == nil || p.runnerLock == nil {
+		return
+	}
+	_ = p.runnerLock.Close()
 }
 
 func (a *App) defaultUpdateStatus() UpdateStatus {
@@ -73,19 +101,25 @@ func (a *App) updatePlatform() string {
 	return runtime.GOOS + "-" + runtime.GOARCH
 }
 
-func (a *App) resolveExecutable() (string, error) {
+func (a *App) resolveExecutable() (string, os.FileInfo, bool, error) {
 	fn := a.exePathFn
+	verifySelf := fn == nil
 	if fn == nil {
 		fn = os.Executable
 	}
 	exe, err := fn()
 	if err != nil {
-		return "", err
+		return "", nil, false, err
 	}
-	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != "" {
-		exe = resolved
+	norm := normalizeTargetPath(exe)
+	if norm == "" {
+		return "", nil, false, errors.New("无法解析当前程序路径")
 	}
-	return filepath.Clean(exe), nil
+	info, err := verifyTargetIdentityLocked(norm, nil, verifySelf)
+	if err != nil {
+		return "", nil, false, err
+	}
+	return norm, info, verifySelf, nil
 }
 
 // UpdateState returns a copy of the latest update status.
@@ -95,7 +129,15 @@ func (a *App) UpdateState() UpdateStatus {
 	return a.update
 }
 
-// PendingUpdate returns the staged replacement binary if an update is ready to apply.
+// WaitUpdate returns the completion channel for the currently active async
+// StartUpdate operation (or nil if none is tracked).
+func (a *App) WaitUpdate() <-chan error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.updateDone
+}
+
+// PendingUpdate returns a read-only snapshot of the staged replacement binary if an update is ready to apply.
 func (a *App) PendingUpdate() *PendingUpdate {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -103,16 +145,61 @@ func (a *App) PendingUpdate() *PendingUpdate {
 		return nil
 	}
 	cp := *a.pendingUpdate
+	cp.runnerLock = nil
 	return &cp
 }
 
-func (a *App) setUpdateStatus(st UpdateStatus, notify bool) {
+// TakePendingUpdate transfers ownership of the staged PendingUpdate (including
+// its active runner lock) out of App so main() can run Apply/Wait/Rollback and
+// call Close() once complete.
+func (a *App) TakePendingUpdate() *PendingUpdate {
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	p := a.pendingUpdate
+	a.pendingUpdate = nil
+	return p
+}
+
+func (a *App) setUpdateStatusIfGen(gen uint64, st UpdateStatus, notify bool) bool {
+	a.mu.Lock()
+	if a.updateGen != gen || a.shuttingDown {
+		a.mu.Unlock()
+		return false
+	}
 	a.update = st
 	a.mu.Unlock()
 	if notify {
 		a.notifySummary()
 	}
+	return true
+}
+
+// cancelPendingUpdateLocked cancels ONLY the in-flight update child context
+// (leaving a.bgCtx intact so supervisor and updateCheckLoop keep running).
+// If a restart timer is pending and has not fired yet, it is aborted and the
+// staged PendingUpdate is returned for best-effort cleanup outside a.mu.
+// Caller MUST hold a.mu.
+func (a *App) cancelPendingUpdateLocked() (context.CancelFunc, *PendingUpdate) {
+	a.updateGen++
+	cancel := a.updateCancel
+	a.updateCancel = nil
+	var aborted *PendingUpdate
+	if a.update.State == "restarting" {
+		if a.updateQuitTimer == nil || a.updateQuitTimer.Stop() {
+			a.updateQuitTimer = nil
+			aborted = a.pendingUpdate
+			a.pendingUpdate = nil
+			a.update = a.defaultUpdateStatus()
+		}
+		// If updateQuitTimer already fired, onQuit is underway; preserve pendingUpdate.
+	} else {
+		if a.updateQuitTimer != nil {
+			a.updateQuitTimer.Stop()
+			a.updateQuitTimer = nil
+		}
+		a.update = a.defaultUpdateStatus()
+	}
+	return cancel, aborted
 }
 
 func isLowerHex64(s string) bool {
@@ -152,108 +239,6 @@ func validateManifestAsset(platform string, asset contract.UpdateAsset) bool {
 	return isLowerHex64(asset.SHA256)
 }
 
-// fetchPortalGET performs an authenticated GET against the configured portal origin
-// with redirects strictly disabled so cookies and downloads never leave the portal.
-func (a *App) fetchPortalGET(ctx context.Context, reqPath string, timeout time.Duration) (*http.Response, error) {
-	if !strings.HasPrefix(reqPath, "/") {
-		return nil, errors.New("invalid portal path")
-	}
-	getClient := func() (*http.Client, uint64, bool, bool) {
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		var base *http.Client
-		usedInteractive := false
-		if a.hasDeviceSess {
-			base = a.deviceClient
-		} else if a.hasInteractive {
-			base = a.interactiveClient
-			usedInteractive = true
-		}
-		return base, a.authGen, a.hasDevice, usedInteractive
-	}
-	doOnce := func(base *http.Client) (*http.Response, error) {
-		if base == nil {
-			return nil, errors.New("请先登录 LinkPort 后再检查更新")
-		}
-		c := &http.Client{
-			Jar:       base.Jar,
-			Transport: base.Transport,
-			Timeout:   timeout,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.portal+reqPath, nil)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Cache-Control", "no-cache")
-		return c.Do(req)
-	}
-
-	base, authGen, hasDev, usedInteractive := getClient()
-	if base == nil && hasDev {
-		if a.EnsureAuthenticated(ctx) == nil {
-			a.mu.Lock()
-			if a.authGen == authGen && a.hasDeviceSess {
-				base = a.deviceClient
-				usedInteractive = false
-			}
-			a.mu.Unlock()
-		}
-	}
-	resp, err := doOnce(base)
-	if err != nil || resp.StatusCode != http.StatusUnauthorized {
-		return resp, err
-	}
-	_ = resp.Body.Close()
-
-	if usedInteractive {
-		a.mu.Lock()
-		var existingDev *http.Client
-		if a.authGen == authGen && a.interactiveClient == base {
-			a.hasInteractive = false
-			a.interactiveClient = newHTTPClient()
-			if a.hasDeviceSess {
-				existingDev = a.deviceClient
-			}
-		}
-		a.mu.Unlock()
-		if existingDev != nil {
-			resp, err = doOnce(existingDev)
-			if err != nil || resp.StatusCode != http.StatusUnauthorized {
-				return resp, err
-			}
-			_ = resp.Body.Close()
-		}
-	}
-
-	a.mu.Lock()
-	canRefresh := a.authGen == authGen && a.hasDevice
-	a.mu.Unlock()
-	if !canRefresh {
-		return nil, errors.New("登录状态已失效，请重新登录后再试")
-	}
-	if err := a.EnsureAuthenticated(ctx); err != nil {
-		return nil, errors.New("登录状态已失效，请重新登录后再试")
-	}
-	a.mu.Lock()
-	var freshDev *http.Client
-	if a.authGen == authGen && a.hasDeviceSess {
-		freshDev = a.deviceClient
-	}
-	a.mu.Unlock()
-	if freshDev == nil {
-		return nil, errors.New("登录状态已失效，请重新登录后再试")
-	}
-	resp, err = doOnce(freshDev)
-	if err == nil && resp.StatusCode == http.StatusUnauthorized {
-		_ = resp.Body.Close()
-		return nil, errors.New("登录状态已失效，请重新登录后再试")
-	}
-	return resp, err
-}
-
 func (a *App) fetchUpdateManifest(ctx context.Context) (contract.UpdateManifest, error) {
 	cctx, cancel := context.WithTimeout(ctx, updateCheckTimeout)
 	defer cancel()
@@ -276,10 +261,14 @@ func (a *App) fetchUpdateManifest(ctx context.Context) (contract.UpdateManifest,
 		return contract.UpdateManifest{}, errors.New("更新清单体积异常")
 	}
 	var m contract.UpdateManifest
-	if err := json.Unmarshal(raw, &m); err != nil || strings.TrimSpace(m.Version) == "" {
+	if err := json.Unmarshal(raw, &m); err != nil {
 		return contract.UpdateManifest{}, errors.New("更新清单格式无效")
 	}
-	m.Version = strings.TrimSpace(m.Version)
+	ver, err := contract.ParseStrictVersion(m.Version)
+	if err != nil {
+		return contract.UpdateManifest{}, errors.New("更新清单版本号无效")
+	}
+	m.Version = ver
 	return m, nil
 }
 
@@ -303,16 +292,34 @@ func (a *App) CheckUpdate(ctx context.Context, manual bool) UpdateStatus {
 		a.mu.Unlock()
 		return prev
 	}
+	a.updateGen++
+	myGen := a.updateGen
+	childCtx, childCancel := context.WithCancel(ctx)
+	a.updateCancel = childCancel
 	a.update.State = "checking"
 	a.update.Error = ""
 	a.mu.Unlock()
+
+	defer func() {
+		childCancel()
+		a.mu.Lock()
+		if a.updateGen == myGen {
+			a.updateCancel = nil
+		}
+		a.mu.Unlock()
+	}()
+
 	if manual {
 		a.notifySummary()
 	}
 
-	manifest, err := a.fetchUpdateManifest(ctx)
+	manifest, err := a.fetchUpdateManifest(childCtx)
 	now := time.Now().Unix()
 	if err != nil {
+		if childCtx.Err() != nil {
+			a.setUpdateStatusIfGen(myGen, prev, false)
+			return a.UpdateState()
+		}
 		if manual {
 			st := a.defaultUpdateStatus()
 			st.State = "error"
@@ -326,13 +333,12 @@ func (a *App) CheckUpdate(ctx context.Context, manual bool) UpdateStatus {
 				st.SHA256 = prev.SHA256
 				st.Size = prev.Size
 			}
-			a.setUpdateStatus(st, true)
+			a.setUpdateStatusIfGen(myGen, st, true)
 			a.logger.Logf("检查更新失败：%s", err.Error())
-			return st
+			return a.UpdateState()
 		}
-		// Silent check: preserve previous status without alarming the user.
-		a.setUpdateStatus(prev, false)
-		return prev
+		a.setUpdateStatusIfGen(myGen, prev, false)
+		return a.UpdateState()
 	}
 
 	platform := a.updatePlatform()
@@ -357,18 +363,33 @@ func (a *App) CheckUpdate(ctx context.Context, manual bool) UpdateStatus {
 			a.logger.Logf("检查更新：当前已是最新版本（%s）", contract.Version)
 		}
 	}
-	a.setUpdateStatus(st, true)
-	return st
+	a.setUpdateStatusIfGen(myGen, st, true)
+	return a.UpdateState()
 }
 
-// StartUpdate launches RunUpdate asynchronously inside the app's lifecycle WaitGroup
-// and returns the immediate UpdateStatus (or an error if an update cannot begin).
+// StartUpdate launches an async update without expected version/SHA binding.
+// User-facing entry points (console HTTP API and Windows tray) should use
+// StartUpdateWithExpect so the installed artifact strictly matches the version
+// and SHA-256 the user confirmed.
 func (a *App) StartUpdate(openConsole bool) (UpdateStatus, error) {
+	return a.StartUpdateWithExpect(openConsole, "", "")
+}
+
+// StartUpdateWithExpect launches an async update inside the app's lifecycle
+// WaitGroup using a child context of bgCtx (so Logout cancels only this update
+// and Shutdown cancels both). Returns an error if an update check is already in
+// progress, if the user is signed out, or if the app is shutting down.
+func (a *App) StartUpdateWithExpect(openConsole bool, expectedVersion, expectedSHA256 string) (UpdateStatus, error) {
 	a.mu.Lock()
 	if a.shuttingDown || a.wgWaiting {
 		st := a.update
 		a.mu.Unlock()
 		return st, errors.New("程序正在退出，无法更新")
+	}
+	if a.update.State == "checking" {
+		st := a.update
+		a.mu.Unlock()
+		return st, errors.New("正在检查更新，请稍候再试")
 	}
 	if a.update.State == "downloading" || a.update.State == "restarting" {
 		st := a.update
@@ -384,6 +405,12 @@ func (a *App) StartUpdate(openConsole bool) (UpdateStatus, error) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
+	a.updateGen++
+	myGen := a.updateGen
+	childCtx, childCancel := context.WithCancel(parentCtx)
+	done := make(chan error, 1)
+	a.updateCancel = childCancel
+	a.updateDone = done
 	a.update.State = "downloading"
 	a.update.Progress = 0
 	a.update.Downloaded = 0
@@ -395,34 +422,64 @@ func (a *App) StartUpdate(openConsole bool) (UpdateStatus, error) {
 
 	go func() {
 		defer a.wg.Done()
-		_ = a.runUpdateLockedStarted(parentCtx, openConsole)
+		defer childCancel()
+		err := a.runUpdateLockedStarted(childCtx, myGen, openConsole, expectedVersion, expectedSHA256)
+		done <- err
+		close(done)
 	}()
 	return st, nil
 }
 
-// RunUpdate downloads, SHA-256 verifies, and stages the latest release binary, then
-// schedules graceful application exit so main() can atomically swap and restart.
+// RunUpdate synchronously downloads, verifies, and stages the latest release
+// binary, scheduling graceful exit so main() can atomically swap and restart.
 func (a *App) RunUpdate(ctx context.Context, openConsole bool) error {
 	a.mu.Lock()
 	if a.shuttingDown {
 		a.mu.Unlock()
 		return errors.New("程序正在退出，无法更新")
 	}
+	if a.update.State == "checking" {
+		a.mu.Unlock()
+		return errors.New("正在检查更新，请稍候再试")
+	}
 	if a.update.State == "downloading" || a.update.State == "restarting" {
 		a.mu.Unlock()
 		return errors.New("更新正在进行中")
 	}
+	a.updateGen++
+	myGen := a.updateGen
+	childCtx, childCancel := context.WithCancel(ctx)
+	a.updateCancel = childCancel
 	a.update.State = "downloading"
 	a.update.Progress = 0
 	a.update.Downloaded = 0
 	a.update.Error = ""
 	a.mu.Unlock()
+	defer childCancel()
 	a.notifySummary()
-	return a.runUpdateLockedStarted(ctx, openConsole)
+	return a.runUpdateLockedStarted(childCtx, myGen, openConsole, "", "")
 }
 
-func (a *App) runUpdateLockedStarted(ctx context.Context, openConsole bool) error {
+func (a *App) runUpdateLockedStarted(ctx context.Context, myGen uint64, openConsole bool, expectedVersion, expectedSHA256 string) error {
+	defer func() {
+		a.mu.Lock()
+		if a.updateGen == myGen {
+			a.updateCancel = nil
+		}
+		a.mu.Unlock()
+	}()
+
+	isStale := func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.updateGen != myGen || a.shuttingDown
+	}
+
 	fail := func(msg string, manifest *contract.UpdateManifest) error {
+		if ctx.Err() != nil {
+			a.setUpdateStatusIfGen(myGen, a.defaultUpdateStatus(), true)
+			return ctx.Err()
+		}
 		st := a.defaultUpdateStatus()
 		st.State = "error"
 		st.CheckedAt = time.Now().Unix()
@@ -437,8 +494,9 @@ func (a *App) runUpdateLockedStarted(ctx context.Context, openConsole bool) erro
 				st.Size = asset.Size
 			}
 		}
-		a.setUpdateStatus(st, true)
-		a.logger.Logf("更新失败：%s", msg)
+		if a.setUpdateStatusIfGen(myGen, st, true) {
+			a.logger.Logf("更新失败：%s", msg)
+		}
 		return errors.New(msg)
 	}
 
@@ -446,13 +504,19 @@ func (a *App) runUpdateLockedStarted(ctx context.Context, openConsole bool) erro
 	if err != nil {
 		return fail(err.Error(), nil)
 	}
+	if isStale() {
+		return context.Canceled
+	}
 	if contract.CompareVersions(manifest.Version, contract.Version) <= 0 {
 		st := a.defaultUpdateStatus()
 		st.LatestVersion = manifest.Version
 		st.State = "up_to_date"
 		st.CheckedAt = time.Now().Unix()
-		a.setUpdateStatus(st, true)
+		a.setUpdateStatusIfGen(myGen, st, true)
 		return errors.New("当前已是最新版本（" + contract.Version + "）")
+	}
+	if expectedVersion != "" && manifest.Version != expectedVersion {
+		return fail(fmt.Sprintf("服务端版本已变更为 %s（原确认 %s），请重新检查更新", manifest.Version, expectedVersion), &manifest)
 	}
 
 	platform := a.updatePlatform()
@@ -463,15 +527,21 @@ func (a *App) runUpdateLockedStarted(ctx context.Context, openConsole bool) erro
 	if !ok || !validateManifestAsset(platform, asset) {
 		return fail("服务端未提供当前平台（"+platform+"）的有效安装包，请手动下载", &manifest)
 	}
+	if expectedSHA256 != "" && subtle.ConstantTimeCompare([]byte(strings.ToLower(expectedSHA256)), []byte(asset.SHA256)) != 1 {
+		return fail("服务端安装包校验和已变更，请重新检查更新", &manifest)
+	}
 
-	exePath, err := a.resolveExecutable()
+	exePath, exeInfo, verifySelf, err := a.resolveExecutable()
 	if err != nil {
 		return fail("无法定位当前程序路径："+err.Error(), &manifest)
+	}
+	if err := checkCanStageUpdate(exePath, verifySelf); err != nil {
+		return fail(err.Error(), &manifest)
 	}
 	exeDir := filepath.Dir(exePath)
 
 	// Verify target directory is writable BEFORE downloading the archive.
-	tmpZip, err := os.CreateTemp(exeDir, ".linkport-update-*.zip.tmp")
+	tmpZip, err := os.CreateTemp(exeDir, ".linkport-dl-*.zip.tmp")
 	if err != nil {
 		return fail("当前程序目录无写入权限，请在控制台手动下载新版替换", &manifest)
 	}
@@ -480,18 +550,17 @@ func (a *App) runUpdateLockedStarted(ctx context.Context, openConsole bool) erro
 		_ = tmpZip.Close()
 		_ = os.Remove(tmpZipPath)
 	}
+	defer cleanupZip()
 
 	a.logger.Logf("开始下载 LinkPort %s（%s，%.2f MB）", manifest.Version, asset.File, float64(asset.Size)/(1024*1024))
 	dlCtx, cancel := context.WithTimeout(ctx, updateDownloadTimeout)
 	defer cancel()
 	resp, err := a.fetchPortalGET(dlCtx, "/downloads/"+asset.File, updateDownloadTimeout)
 	if err != nil {
-		cleanupZip()
 		return fail("下载安装包失败："+err.Error(), &manifest)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		cleanupZip()
 		return fail(fmt.Sprintf("下载安装包失败（HTTP %d）", resp.StatusCode), &manifest)
 	}
 
@@ -502,16 +571,17 @@ func (a *App) runUpdateLockedStarted(ctx context.Context, openConsole bool) erro
 	lastPct := -1
 	lastReport := time.Now()
 	for {
+		if isStale() {
+			return context.Canceled
+		}
 		n, rerr := reader.Read(buf)
 		if n > 0 {
 			if _, werr := tmpZip.Write(buf[:n]); werr != nil {
-				cleanupZip()
 				return fail("写入临时安装包失败："+werr.Error(), &manifest)
 			}
 			_, _ = hasher.Write(buf[:n])
 			written += int64(n)
 			if written > asset.Size {
-				cleanupZip()
 				return fail("安装包大小超出清单声明，已中止更新", &manifest)
 			}
 			pct := int(written * 100 / asset.Size)
@@ -522,13 +592,15 @@ func (a *App) runUpdateLockedStarted(ctx context.Context, openConsole bool) erro
 				lastPct = pct
 				lastReport = time.Now()
 				a.mu.Lock()
-				a.update.LatestVersion = manifest.Version
-				a.update.Available = true
-				a.update.CanSelfUpdate = true
-				a.update.State = "downloading"
-				a.update.Progress = pct
-				a.update.Downloaded = written
-				a.update.Total = asset.Size
+				if a.updateGen == myGen && !a.shuttingDown {
+					a.update.LatestVersion = manifest.Version
+					a.update.Available = true
+					a.update.CanSelfUpdate = true
+					a.update.State = "downloading"
+					a.update.Progress = pct
+					a.update.Downloaded = written
+					a.update.Total = asset.Size
+				}
 				a.mu.Unlock()
 			}
 		}
@@ -536,42 +608,68 @@ func (a *App) runUpdateLockedStarted(ctx context.Context, openConsole bool) erro
 			break
 		}
 		if rerr != nil {
-			cleanupZip()
 			return fail("下载中断："+rerr.Error(), &manifest)
 		}
 	}
-	if err := tmpZip.Close(); err != nil {
-		_ = os.Remove(tmpZipPath)
+	if err := tmpZip.Sync(); err != nil {
 		return fail("保存临时安装包失败："+err.Error(), &manifest)
 	}
 	if written != asset.Size {
-		_ = os.Remove(tmpZipPath)
 		return fail("安装包下载不完整，请重试", &manifest)
 	}
 	gotSum := hex.EncodeToString(hasher.Sum(nil))
 	if subtle.ConstantTimeCompare([]byte(gotSum), []byte(asset.SHA256)) != 1 {
-		_ = os.Remove(tmpZipPath)
 		return fail("安装包 SHA-256 校验不匹配，已拒绝安装", &manifest)
 	}
 
-	stagedPath, err := extractVerifiedBinary(tmpZipPath, exeDir, asset.Binary, platform)
-	_ = os.Remove(tmpZipPath)
+	txID := randHex(8)
+	// Extract directly from the exact already-hashed *os.File (no path-reopen TOCTOU),
+	// recording an independent binary SHA-256 and FileInfo for re-verification under
+	// the target lock right before replacing the executable.
+	stagedPath, binSHA, binSize, stagedInfo, err := extractVerifiedBinary(tmpZip, asset.Size, exePath, exeDir, txID, asset.Binary, platform)
 	if err != nil {
 		return fail("解压校验新版程序失败："+err.Error(), &manifest)
 	}
+	backupPath := filepath.Join(exeDir, backupFileName(txID, isWindowsTargetPath(exePath)))
+	rec := updateReceipt{
+		TxID:         txID,
+		Target:       exePath,
+		Backup:       backupPath,
+		Staged:       stagedPath,
+		Version:      manifest.Version,
+		SHA256:       asset.SHA256,
+		BinarySHA256: binSHA,
+		BinarySize:   binSize,
+		Stage:        receiptStageStaged,
+	}
+	runnerLock, err := stageUpdateReceipt(exePath, exeInfo, verifySelf, rec)
+	if err != nil {
+		_ = removeOwnedFileIfSame(exePath, txID, stagedPath, "staged", stagedInfo)
+		return fail("写入更新事务回执失败："+err.Error(), &manifest)
+	}
+	pending := &PendingUpdate{
+		TxID:          txID,
+		Target:        exePath,
+		Backup:        backupPath,
+		Staged:        stagedPath,
+		Version:       manifest.Version,
+		SHA256:        asset.SHA256,
+		BinarySHA256:  binSHA,
+		BinarySize:    binSize,
+		TargetInfo:    exeInfo,
+		StagedInfo:    stagedInfo,
+		VerifySelfExe: verifySelf,
+		OpenConsole:   openConsole,
+		runnerLock:    runnerLock,
+	}
 
 	a.mu.Lock()
-	if a.shuttingDown {
+	if a.shuttingDown || a.updateGen != myGen {
 		a.mu.Unlock()
-		_ = os.Remove(stagedPath)
-		return errors.New("程序正在退出，已取消更新")
+		cleanupAbortedPendingUpdate(pending)
+		return context.Canceled
 	}
-	a.pendingUpdate = &PendingUpdate{
-		Target:      exePath,
-		Staged:      stagedPath,
-		Version:     manifest.Version,
-		OpenConsole: openConsole,
-	}
+	a.pendingUpdate = pending
 	a.update = UpdateStatus{
 		CurrentVersion: contract.Version,
 		LatestVersion:  manifest.Version,
@@ -588,187 +686,132 @@ func (a *App) runUpdateLockedStarted(ctx context.Context, openConsole bool) erro
 		Size:           asset.Size,
 	}
 	onQuit := a.onQuit
+	if onQuit != nil {
+		a.updateQuitTimer = time.AfterFunc(updateQuitDelay, onQuit)
+	}
 	a.mu.Unlock()
 	a.logger.Logf("LinkPort %s 校验通过，正在退出并替换重启", manifest.Version)
 	a.notifySummary()
-
-	if onQuit != nil {
-		time.AfterFunc(300*time.Millisecond, onQuit)
-	}
 	return nil
 }
 
-func extractVerifiedBinary(zipPath, dstDir, wantBinary, platform string) (string, error) {
+func extractVerifiedBinary(zipFile *os.File, zipSize int64, exePath, dstDir, txID, wantBinary, platform string) (string, string, int64, os.FileInfo, error) {
 	if wantBinary == "" || strings.ContainsAny(wantBinary, `/\`) || wantBinary == "." || wantBinary == ".." {
-		return "", errors.New("非法的目标可执行文件名")
+		return "", "", 0, nil, errors.New("非法的目标可执行文件名")
 	}
-	zr, err := zip.OpenReader(zipPath)
+	zr, err := zip.NewReader(zipFile, zipSize)
 	if err != nil {
-		return "", err
+		return "", "", 0, nil, err
 	}
-	defer zr.Close()
+	if len(zr.File) > maxUpdateZipEntries {
+		return "", "", 0, nil, errors.New("安装包内文件条目数量超出限制")
+	}
 
 	var target *zip.File
 	for _, f := range zr.File {
-		if f.Name == wantBinary && !f.FileInfo().IsDir() && f.Mode()&os.ModeSymlink == 0 {
-			target = f
-			break
+		if f.Name != wantBinary {
+			continue
 		}
+		if f.FileInfo().IsDir() || f.Mode()&os.ModeSymlink != 0 {
+			return "", "", 0, nil, errors.New("安装包中目标程序条目类型非法")
+		}
+		if target != nil {
+			return "", "", 0, nil, errors.New("安装包中包含重复的目标可执行文件条目")
+		}
+		target = f
 	}
 	if target == nil {
-		return "", errors.New("安装包中缺少 " + wantBinary)
+		return "", "", 0, nil, errors.New("安装包中缺少 " + wantBinary)
 	}
 	if target.UncompressedSize64 > maxUpdateBinBytes {
-		return "", errors.New("解压后程序体积超出限制")
+		return "", "", 0, nil, errors.New("解压后程序体积超出限制")
 	}
 
 	rc, err := target.Open()
 	if err != nil {
-		return "", err
+		return "", "", 0, nil, err
 	}
 	defer rc.Close()
 
-	tmpBin, err := os.CreateTemp(dstDir, ".linkport-new-*.tmp")
-	if err != nil {
-		return "", err
+	mode := os.FileMode(0755)
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat(exePath); err == nil {
+			mode = info.Mode().Perm() | 0700
+		}
 	}
-	tmpBinPath := tmpBin.Name()
+	stagedPath := filepath.Join(dstDir, stagedFileName(txID))
+	tmpBin, err := os.OpenFile(stagedPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, mode)
+	if err != nil {
+		return "", "", 0, nil, err
+	}
 	cleanup := func() {
 		_ = tmpBin.Close()
-		_ = os.Remove(tmpBinPath)
+		_ = os.Remove(stagedPath)
 	}
 
-	var magic [4]byte
-	mn, err := io.ReadFull(rc, magic[:])
-	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
-		cleanup()
-		return "", err
-	}
-	if !hasValidBinaryMagic(platform, magic[:mn]) {
-		cleanup()
-		return "", errors.New("新版程序文件头格式无效")
-	}
-	if _, err := tmpBin.Write(magic[:mn]); err != nil {
-		cleanup()
-		return "", err
-	}
-	copied, err := io.Copy(tmpBin, io.LimitReader(rc, maxUpdateBinBytes-int64(mn)+1))
+	binHasher := sha256.New()
+	copied, err := io.Copy(io.MultiWriter(tmpBin, binHasher), io.LimitReader(rc, maxUpdateBinBytes+1))
 	if err != nil {
 		cleanup()
-		return "", err
+		return "", "", 0, nil, err
 	}
-	if int64(mn)+copied > maxUpdateBinBytes {
+	if copied <= 0 || copied > maxUpdateBinBytes {
 		cleanup()
-		return "", errors.New("解压后程序体积超出限制")
+		return "", "", 0, nil, errors.New("解压后程序体积超出限制")
 	}
-	_ = tmpBin.Chmod(0755)
+	if err := validateBinaryHeader(tmpBin, platform); err != nil {
+		cleanup()
+		return "", "", 0, nil, err
+	}
+	if runtime.GOOS != "windows" {
+		if err := tmpBin.Chmod(mode); err != nil {
+			cleanup()
+			return "", "", 0, nil, err
+		}
+	}
 	if err := tmpBin.Sync(); err != nil {
 		cleanup()
-		return "", err
+		return "", "", 0, nil, err
+	}
+	stagedInfo, err := tmpBin.Stat()
+	if err != nil {
+		cleanup()
+		return "", "", 0, nil, err
 	}
 	if err := tmpBin.Close(); err != nil {
-		_ = os.Remove(tmpBinPath)
-		return "", err
+		_ = os.Remove(stagedPath)
+		return "", "", 0, nil, err
 	}
-	return tmpBinPath, nil
+	return stagedPath, hex.EncodeToString(binHasher.Sum(nil)), copied, stagedInfo, nil
 }
 
-func hasValidBinaryMagic(platform string, header []byte) bool {
-	if strings.HasPrefix(platform, "windows-") {
-		return len(header) >= 2 && header[0] == 'M' && header[1] == 'Z'
-	}
-	if strings.HasPrefix(platform, "linux-") {
-		return len(header) >= 4 && header[0] == 0x7f && header[1] == 'E' && header[2] == 'L' && header[3] == 'F'
-	}
-	return len(header) > 0
-}
-
-func renameWithRetry(src, dst string) error {
-	var lastErr error
-	for i := 0; i < 5; i++ {
-		if err := os.Rename(src, dst); err == nil {
-			return nil
-		} else {
-			lastErr = err
+func validateBinaryHeader(f *os.File, platform string) error {
+	switch platform {
+	case "windows-amd64":
+		pf, err := pe.NewFile(f)
+		if err != nil {
+			return errors.New("新版程序文件头格式无效（非合法 PE 可执行文件）")
 		}
-		time.Sleep(200 * time.Millisecond)
-	}
-	return lastErr
-}
-
-// ApplyStagedUpdate moves the running executable aside to ".old" and promotes
-// the verified staged binary into its place, rolling back automatically on error.
-func ApplyStagedUpdate(p *PendingUpdate) error {
-	if p == nil || p.Target == "" || p.Staged == "" {
-		return errors.New("invalid pending update")
-	}
-	oldPath := p.Target + ".old"
-	_ = os.Remove(oldPath)
-	if err := renameWithRetry(p.Target, oldPath); err != nil {
-		_ = os.Remove(p.Staged)
-		return fmt.Errorf("无法备份当前程序：%w", err)
-	}
-	if err := renameWithRetry(p.Staged, p.Target); err != nil {
-		_ = renameWithRetry(oldPath, p.Target)
-		_ = os.Remove(p.Staged)
-		return fmt.Errorf("无法替换新版程序：%w", err)
-	}
-	return nil
-}
-
-// RollbackStagedUpdate restores the ".old" backup if launching the updated binary failed.
-func RollbackStagedUpdate(p *PendingUpdate) {
-	if p == nil || p.Target == "" {
-		return
-	}
-	oldPath := p.Target + ".old"
-	if _, err := os.Stat(oldPath); err != nil {
-		return
-	}
-	_ = os.Remove(p.Target + ".failed")
-	if renameWithRetry(p.Target, p.Target+".failed") == nil {
-		if renameWithRetry(oldPath, p.Target) == nil {
-			_ = os.Remove(p.Target + ".failed")
+		defer pf.Close()
+		if pf.Machine != pe.IMAGE_FILE_MACHINE_AMD64 {
+			return errors.New("新版程序 CPU 架构不匹配（需要 windows-amd64）")
 		}
-	}
-	if p.Staged != "" {
-		_ = os.Remove(p.Staged)
-	}
-}
-
-// CleanupStagedUpdates removes leftover ".old" and stale temporary update files
-// next to exePath after startup. Safe to run in a background goroutine.
-func CleanupStagedUpdates(exePath string) {
-	if exePath == "" {
-		return
-	}
-	if resolved, err := filepath.EvalSymlinks(exePath); err == nil && resolved != "" {
-		exePath = resolved
-	}
-	oldPath := exePath + ".old"
-	for i := 0; i < 10; i++ {
-		err := os.Remove(oldPath)
-		if err == nil || errors.Is(err, os.ErrNotExist) {
-			break
+		if _, ok := pf.OptionalHeader.(*pe.OptionalHeader64); !ok {
+			return errors.New("新版程序文件头格式无效（缺少 PE32+ 可选头）")
 		}
-		time.Sleep(250 * time.Millisecond)
-	}
-	_ = os.Remove(exePath + ".failed")
-
-	dir := filepath.Dir(exePath)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	cutoff := time.Now().Add(-30 * time.Minute)
-	for _, e := range entries {
-		name := e.Name()
-		if !strings.HasPrefix(name, ".linkport-update-") && !strings.HasPrefix(name, ".linkport-new-") {
-			continue
+		return nil
+	case "linux-amd64":
+		ef, err := elf.NewFile(f)
+		if err != nil {
+			return errors.New("新版程序文件头格式无效（非合法 ELF 可执行文件）")
 		}
-		if info, err := e.Info(); err == nil && info.ModTime().Before(cutoff) {
-			_ = os.Remove(filepath.Join(dir, name))
+		defer ef.Close()
+		if ef.Class != elf.ELFCLASS64 || ef.Machine != elf.EM_X86_64 {
+			return errors.New("新版程序 CPU 架构不匹配（需要 linux-amd64）")
 		}
+		return nil
+	default:
+		return errors.New("当前平台暂不支持自动替换")
 	}
 }
 
