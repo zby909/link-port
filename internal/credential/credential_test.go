@@ -206,8 +206,11 @@ func TestKeychainStoreSecurityAndBehavior(t *testing.T) {
 			if strings.Contains(call.stdin, " -A ") {
 				t.Fatalf("must never grant unrestricted -A ACL: %q", call.stdin)
 			}
-			if !strings.Contains(call.stdin, "-T /usr/bin/security") {
-				t.Fatalf("expected explicit -T /usr/bin/security ACL: %q", call.stdin)
+			if strings.Contains(call.stdin, " -T ") {
+				t.Fatalf("must omit -T so -U updates do not invoke SecKeychainItemSetAccess prompt: %q", call.stdin)
+			}
+			if !strings.HasPrefix(call.stdin, "add-generic-password -U ") || !strings.Contains(call.stdin, " -X ") {
+				t.Fatalf("expected add-generic-password -U with -X hex payload: %q", call.stdin)
 			}
 		}
 	}

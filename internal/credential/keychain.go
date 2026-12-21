@@ -230,7 +230,11 @@ func buildKeychainAddLine(service, account string, hexPayload []byte, keychainPa
 			return nil, err
 		}
 	}
-	prefix := "add-generic-password -U -s " + service + " -a " + account + " -l " + keychainLabel + " -T " + securityBinaryPath + " -X "
+	// Intentionally omit -A and -T: with no explicit access flags, SecurityTool
+	// creates new items with the default ACL (trusting only the creator binary,
+	// /usr/bin/security), and on -U updates it modifies content in-place without
+	// calling SecKeychainItemSetAccess (which triggers a blocking GUI ACL prompt).
+	prefix := "add-generic-password -U -s " + service + " -a " + account + " -l " + keychainLabel + " -X "
 	buf := make([]byte, 0, len(prefix)+len(hexPayload)+len(quotedPath)+2)
 	buf = append(buf, prefix...)
 	buf = append(buf, hexPayload...)
