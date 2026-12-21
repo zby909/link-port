@@ -235,6 +235,30 @@ select:focus {
   border-color: var(--pine);
   box-shadow: 0 0 0 3px #206d451a;
 }
+.pwd-wrap {
+  position: relative;
+  margin-top: 6px;
+}
+.pwd-wrap input {
+  margin-top: 0;
+  padding-right: 68px;
+}
+.pwd-toggle {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  min-height: 32px;
+  height: 32px;
+  padding: 0 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--pine);
+  border-radius: 6px;
+}
+.pwd-toggle:hover {
+  background: #e6ede6;
+}
 .preview-box {
   margin-top: 14px;
   padding: 12px 14px;

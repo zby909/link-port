@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -155,13 +156,14 @@ var backoffSteps = []time.Duration{
 }
 
 type App struct {
-	portal    string
-	dataDir   string
-	cfgPath   string
-	trayMode  bool
-	credStore credential.Store
-	autostart AutostartController
-	logger    *RingLogger
+	portal        string
+	dataDir       string
+	cfgPath       string
+	credStatePath string
+	trayMode      bool
+	credStore     credential.Store
+	autostart     AutostartController
+	logger        *RingLogger
 
 	onSummary func(Summary)
 	onQuit    func()
@@ -177,25 +179,35 @@ type App struct {
 	instanceID          string
 	allowLegacyInstance bool
 	authGen             uint64
-	nextLoginSeq        uint64
-	committedLoginSeq   uint64
-	pauseGen            uint64
-	svcGen              map[string]uint64
-	pubApproveGen       map[string]uint64 // bumped ONLY on approval commits and stop/delete (never on failed/temp starts)
-	visApproveGen       map[string]uint64 // bumped ONLY on approval commits and disconnect/stop/delete
-	jobSeq              uint64
-	user                string
-	device              credential.ProtectedDevice
-	hasDevice           bool
-	hasInteractive      bool
-	hasDeviceSess       bool
-	deviceSessExpires   int64
-	paused              bool
-	needsLogin          bool
-	lastError           string
-	shuttingDown        bool
-	wgWaiting           bool
-	bgCtx               context.Context
+	// Serializes OS credential store I/O (DPAPI / macOS Keychain) and
+	// cred-state.json strictly outside a.mu. Lock ordering invariant:
+	// ALWAYS acquire credMu before mu.
+	credMu           sync.Mutex
+	credGen          uint64
+	credClearPending bool
+	credClearStatus  string // "", "retrying", "failed"
+	credLoadPending  bool
+	credLoadStatus   string // "", "retrying", "failed"
+
+	nextLoginSeq      uint64
+	committedLoginSeq uint64
+	pauseGen          uint64
+	svcGen            map[string]uint64
+	pubApproveGen     map[string]uint64 // bumped ONLY on approval commits and stop/delete (never on failed/temp starts)
+	visApproveGen     map[string]uint64 // bumped ONLY on approval commits and disconnect/stop/delete
+	jobSeq            uint64
+	user              string
+	device            credential.ProtectedDevice
+	hasDevice         bool
+	hasInteractive    bool
+	hasDeviceSess     bool
+	deviceSessExpires int64
+	paused            bool
+	needsLogin        bool
+	lastError         string
+	shuttingDown      bool
+	wgWaiting         bool
+	bgCtx             context.Context
 
 	updateGen       uint64
 	update          UpdateStatus
@@ -239,9 +251,11 @@ func randHex(n int) string {
 func NewApp(opts Options) *App {
 	dataDir := opts.DataDir
 	cfgPath := ""
+	credStatePath := ""
 	logDir := ""
 	if dataDir != "" {
 		cfgPath = filepath.Join(dataDir, "config.json")
+		credStatePath = filepath.Join(dataDir, "cred-state.json")
 		logDir = filepath.Join(dataDir, "logs")
 	}
 	store := opts.CredStore
@@ -272,6 +286,7 @@ func NewApp(opts Options) *App {
 		portal:           portal,
 		dataDir:          dataDir,
 		cfgPath:          cfgPath,
+		credStatePath:    credStatePath,
 		trayMode:         opts.TrayMode,
 		credStore:        store,
 		autostart:        opts.Autostart,
@@ -301,16 +316,47 @@ func NewApp(opts Options) *App {
 	a.deviceClient = newTrackingHTTPClient(&a.devCookieGen)
 	a.update = a.defaultUpdateStatus()
 
-	// Load DPAPI-protected device identity bound to this exact PortalOrigin.
-	if dev, err := store.Load(); err == nil {
+	// Load OS-protected device identity (Windows DPAPI / macOS Keychain) bound
+	// to this exact PortalOrigin. Strictly fail-closed: if cred-state.json is
+	// unreadable/corrupt, or marks PendingClear / blocks this DeviceID, NEVER
+	// auto-restore any device credential.
+	blockState, blockErr := loadCredBlockState(a.credStatePath)
+	blockForThisPortal := blockState.PortalOrigin == "" || strings.EqualFold(strings.TrimRight(blockState.PortalOrigin, "/"), portal)
+	if blockErr != nil {
+		a.credClearPending = true
+		a.credClearStatus = "failed"
+		a.needsLogin = true
+		a.lastError = "本机凭据防恢复状态文件异常（" + blockErr.Error() + "），已禁止自动恢复设备登录，请重新登录或检查数据目录"
+		a.logger.Logf("警告：读取本机凭据防恢复状态文件失败（%v），已按 fail-closed 策略禁止自动加载设备凭据", blockErr)
+	} else if blockState.PendingClear && blockForThisPortal {
+		a.credClearPending = true
+		a.credClearStatus = "retrying"
+		a.lastError = "上次退出或解绑时本机加密凭据清除未确认，正在后台重试清理"
+		a.logger.Logf("检测到上次未确认的设备凭据清除意图，已禁止自动恢复并将在后台重试清理")
+	} else if dev, err := store.Load(); err == nil {
 		if strings.EqualFold(strings.TrimRight(dev.PortalOrigin, "/"), portal) {
-			a.device = dev
-			a.hasDevice = true
-			a.user = dev.Account
-			a.logger.Logf("已加载受保护的本机设备凭据（账号 %s）", dev.Account)
+			if blockForThisPortal && blockState.isBlocked(dev.DeviceID) {
+				if perr := mergeCredBlockState(a.credStatePath, portal, dev.DeviceID, true); perr != nil {
+					a.logger.Logf("警告：更新阻断设备待清理标记失败：%v", perr)
+				}
+				a.credClearPending = true
+				a.credClearStatus = "retrying"
+				a.lastError = "检测到未提交或已解绑的残留本机设备凭据，已禁止自动恢复并将在后台清理"
+				a.logger.Logf("警告：本机凭据存储中发现已阻断的设备（%s），已拒绝加载并安排后台清理", dev.DeviceID)
+			} else {
+				a.device = dev
+				a.hasDevice = true
+				a.user = dev.Account
+				a.logger.Logf("已加载受保护的本机设备凭据（账号 %s）", dev.Account)
+			}
 		} else {
 			a.logger.Logf("检测到控制台地址变化（原 %s -> 现 %s），忽略旧设备凭据", dev.PortalOrigin, portal)
 		}
+	} else if store.Supported() && !errors.Is(err, credential.ErrNotFound) {
+		a.credLoadPending = true
+		a.credLoadStatus = "retrying"
+		a.lastError = "等待本机加密凭据解锁（" + err.Error() + "）"
+		a.logger.Logf("警告：启动时暂时无法读取本机设备凭据（%v），将在后台自动重试", err)
 	}
 	return a
 }
@@ -398,6 +444,9 @@ func (a *App) Start(ctx context.Context) {
 	a.stopBg = cancel
 	a.bgCtx = bgCtx
 	hasDev := a.hasDevice
+	credLoadPending := a.credLoadPending
+	credClearStartupRetry := a.credClearPending && a.credClearStatus == "retrying"
+	startCredGen := a.credGen
 	if !a.wgWaiting {
 		a.wg.Add(2)
 		go func() {
@@ -408,6 +457,23 @@ func (a *App) Start(ctx context.Context) {
 			defer a.wg.Done()
 			a.updateCheckLoop(bgCtx)
 		}()
+		if credLoadPending {
+			a.wg.Add(1)
+			go func() {
+				defer a.wg.Done()
+				a.retryCredLoadLoop(bgCtx)
+			}()
+		}
+		if credClearStartupRetry {
+			a.wg.Add(1)
+			go func() {
+				defer a.wg.Done()
+				if err := a.clearCredStoreForGen(startCredGen, ""); err != nil {
+					a.logger.Logf("警告：启动时清理上次残留本机设备凭据失败：%v", err)
+				}
+				a.notifySummary()
+			}()
+		}
 	}
 	a.mu.Unlock()
 

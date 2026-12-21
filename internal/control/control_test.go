@@ -472,7 +472,46 @@ func TestDownloadManifestEndpoint(t *testing.T) {
 		t.Fatalf("unexpected linux asset: %+v", linAsset)
 	}
 	if _, exists := m.Assets["darwin-arm64"]; exists {
-		t.Fatalf("missing darwin asset should be omitted from manifest")
+		t.Fatalf("missing darwin-arm64 asset should be omitted from manifest")
+	}
+	if _, exists := m.Assets["darwin-amd64"]; exists {
+		t.Fatalf("missing darwin-amd64 asset should be omitted from manifest")
+	}
+
+	// Add macOS Apple Silicon and Intel archives and verify both appear in manifest & downloads.
+	macArmBytes := []byte("fake-darwin-arm64-zip")
+	macAmdBytes := []byte("fake-darwin-amd64-zip")
+	if err := os.WriteFile(filepath.Join(dlDir, "LinkPort-darwin-arm64.zip"), macArmBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dlDir, "LinkPort-darwin-amd64.zip"), macAmdBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	reqMan2 := httptest.NewRequest("GET", "https://portal.example.test/downloads/manifest.json", nil)
+	reqMan2.AddCookie(authCookie)
+	recMan2 := httptest.NewRecorder()
+	h.ServeHTTP(recMan2, reqMan2)
+	if recMan2.Code != http.StatusOK {
+		t.Fatalf("expected 200 for manifest.json with darwin assets, got %d", recMan2.Code)
+	}
+	var m2 contract.UpdateManifest
+	if err := json.Unmarshal(recMan2.Body.Bytes(), &m2); err != nil {
+		t.Fatalf("decode manifest2: %v", err)
+	}
+	if a, ok := m2.Assets["darwin-arm64"]; !ok || a.File != "LinkPort-darwin-arm64.zip" || a.Binary != "LinkPort-darwin-arm64" || a.Size != int64(len(macArmBytes)) || a.SHA256 != digest(string(macArmBytes)) {
+		t.Fatalf("unexpected darwin-arm64 asset: %+v", a)
+	}
+	if a, ok := m2.Assets["darwin-amd64"]; !ok || a.File != "LinkPort-darwin-amd64.zip" || a.Binary != "LinkPort-darwin-amd64" || a.Size != int64(len(macAmdBytes)) || a.SHA256 != digest(string(macAmdBytes)) {
+		t.Fatalf("unexpected darwin-amd64 asset: %+v", a)
+	}
+	for _, fn := range []string{"LinkPort-darwin-arm64.zip", "LinkPort-darwin-amd64.zip"} {
+		reqDL := httptest.NewRequest("HEAD", "https://portal.example.test/downloads/"+fn, nil)
+		reqDL.AddCookie(authCookie)
+		recDL := httptest.NewRecorder()
+		h.ServeHTTP(recDL, reqDL)
+		if recDL.Code != http.StatusOK {
+			t.Fatalf("expected 200 for HEAD /downloads/%s, got %d", fn, recDL.Code)
+		}
 	}
 
 	// HEAD manifest.json succeeds; unknown download path returns 404.

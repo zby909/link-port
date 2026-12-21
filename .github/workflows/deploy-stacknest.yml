@@ -70,11 +70,16 @@ jobs:
             exit 1
           fi
 
-      - name: Verify CGO_ENABLED=0 Windows GUI & Linux cross-compilation
+      - name: Verify CGO_ENABLED=0 Windows, macOS & Linux cross-compilation
         run: |
+          set -euo pipefail
+          GOOS=darwin GOARCH=arm64 go vet ./cmd/desk ./internal/credential ./internal/desktop
+          GOOS=darwin GOARCH=amd64 go vet ./cmd/desk ./internal/credential ./internal/desktop
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/portal ./cmd/portal
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o /tmp/LinkPort-windows-amd64.exe ./cmd/desk
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/LinkPort-linux-amd64 ./cmd/desk
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o /tmp/LinkPort-darwin-arm64 ./cmd/desk
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/LinkPort-darwin-amd64 ./cmd/desk
 
   verify-windows:
     runs-on: windows-2022
@@ -94,8 +99,30 @@ jobs:
           go vet ./cmd/desk ./internal/credential ./internal/desktop
           go test -count=1 ./cmd/desk ./internal/contract ./internal/credential ./internal/desktop ./internal/web
 
+  verify-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+
+      - name: Run native macOS desktop, Keychain & LaunchAgent tests (${{ matrix.os }})
+        run: |
+          set -euo pipefail
+          go vet ./cmd/desk ./internal/credential ./internal/desktop
+          go test -race -count=1 ./cmd/desk ./internal/contract ./internal/credential ./internal/desktop ./internal/web
+
   build-and-deploy:
-    needs: [verify, verify-windows]
+    needs: [verify, verify-windows, verify-macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:

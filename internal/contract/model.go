@@ -85,7 +85,6 @@ type Input struct {
 	RequestID       string `json:"requestId,omitempty"`
 	Ticket          string `json:"ticket,omitempty"`
 	LaunchOnStartup *bool  `json:"launchOnStartup,omitempty"`
-	StartMinimized  *bool  `json:"startMinimized,omitempty"`
 	ExpectedVersion string `json:"expectedVersion,omitempty"`
 	ExpectedSHA256  string `json:"expectedSha256,omitempty"`
 }

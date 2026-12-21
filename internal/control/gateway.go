@@ -508,6 +508,7 @@ var knownDownloadAssets = []struct {
 	{platform: "windows-amd64", file: "LinkPort-windows-amd64.zip", binary: "LinkPort-windows-amd64.exe"},
 	{platform: "linux-amd64", file: "LinkPort-linux-amd64.zip", binary: "LinkPort-linux-amd64"},
 	{platform: "darwin-arm64", file: "LinkPort-darwin-arm64.zip", binary: "LinkPort-darwin-arm64"},
+	{platform: "darwin-amd64", file: "LinkPort-darwin-amd64.zip", binary: "LinkPort-darwin-amd64"},
 }
 
 type cachedAssetDigest struct {

@@ -31,6 +31,25 @@ func formatRollbackNotice(cause string, rbErr error, backupPath string) string {
 	return fmt.Sprintf("更新失败（%s），且自动回滚失败（%v）。\n\n原版本备份保留在：%s\n请手动将其改回原程序名，或登录控制台重新下载。", cause, rbErr, backupPath)
 }
 
+func resolvePortalURL(dataDir, customPortal, envPortal, fallbackPortal string) (normalized string, explicit bool, err error) {
+	explicitVal := strings.TrimSpace(customPortal)
+	target := explicitVal
+	if target == "" {
+		target = strings.TrimSpace(envPortal)
+	}
+	if target == "" {
+		target = strings.TrimSpace(desktop.LoadSavedPortal(dataDir))
+	}
+	if target == "" {
+		target = fallbackPortal
+	}
+	norm, err := contract.ValidatePortalURL(target, false)
+	if err != nil {
+		return "", explicitVal != "", err
+	}
+	return norm, explicitVal != "", nil
+}
+
 func envWithVar(base []string, key, value string) []string {
 	prefix := key + "="
 	out := make([]string, 0, len(base)+1)
@@ -51,6 +70,7 @@ func main() {
 	updateTx := strings.TrimSpace(os.Getenv(desktop.EnvUpdateTx))
 	_ = os.Unsetenv(desktop.EnvUpdateTx)
 	var readyReported atomic.Bool
+	var updateReadyPermErr atomic.Value
 
 	failStartup := func(title, msg string) {
 		// When spawned by the updater parent, report fatal pre-ready errors via
@@ -65,6 +85,26 @@ func main() {
 		os.Exit(1)
 	}
 
+	// If a mid-swap crash left the original executable missing and the user
+	// launched the verified backup binary directly, automatically restore the
+	// original executable and re-launch it.
+	if updateTx == "" && exePath != "" {
+		if restoredTarget, recErr := desktop.RecoverInterruptedSwapFromBackup(exePath); recErr != nil {
+			showFatalError("LinkPort 更新恢复失败", recErr.Error())
+			os.Exit(1)
+		} else if restoredTarget != "" {
+			cmd := exec.Command(restoredTarget, os.Args[1:]...)
+			cmd.Stdin = nil
+			cmd.Stdout = nil
+			cmd.Stderr = nil
+			if startErr := cmd.Start(); startErr != nil {
+				showFatalError("LinkPort 已恢复原程序", fmt.Sprintf("已将原程序恢复至：%s\n但自动拉起失败（%v），请直接运行该程序。", restoredTarget, startErr))
+				os.Exit(1)
+			}
+			return
+		}
+	}
+
 	var customPortal string
 	var noOpen bool
 	var minimized bool
@@ -73,14 +113,8 @@ func main() {
 	flag.BoolVar(&minimized, "minimized", false, "start silently in system tray without opening browser")
 	flag.Parse()
 
-	target := strings.TrimSpace(customPortal)
-	if target == "" {
-		target = strings.TrimSpace(os.Getenv("LINKPORT_PORTAL"))
-	}
-	if target == "" {
-		target = portalURL
-	}
-	normalizedPortal, err := contract.ValidatePortalURL(target, false)
+	dataDir := desktop.DefaultDataDir()
+	normalizedPortal, explicitPortal, err := resolvePortalURL(dataDir, customPortal, os.Getenv("LINKPORT_PORTAL"), portalURL)
 	if err != nil {
 		failStartup("LinkPort 启动失败", err.Error())
 	}
@@ -94,11 +128,16 @@ func main() {
 			failStartup("LinkPort 启动失败", "检测到另一个 LinkPort 实例正在运行")
 		}
 		// Existing instance has been signaled to open the console in the browser.
+		// Never mutate config.json from a secondary instance.
 		return
 	}
 	defer inst.Close()
 
-	dataDir := desktop.DefaultDataDir()
+	if explicitPortal {
+		if err := desktop.SavePreferredPortal(dataDir, normalizedPortal); err != nil {
+			failStartup("LinkPort 启动失败", "无法保存指定的控制台地址（"+err.Error()+"），为防止下次启动回退到默认地址已中止启动")
+		}
+	}
 
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -143,6 +182,26 @@ func main() {
 	var readyOnce sync.Once
 	onReady := func() {
 		readyOnce.Do(func() {
+			if updateTx != "" && exePath != "" {
+				var permErr, retryErr error
+				for attempt := 0; attempt < 3; attempt++ {
+					permErr, retryErr = desktop.WriteUpdateReadyMarker(exePath, updateTx)
+					if permErr != nil || retryErr == nil {
+						break
+					}
+					if attempt < 2 {
+						time.Sleep(100 * time.Millisecond)
+					}
+				}
+				if permErr != nil {
+					updateReadyPermErr.Store(permErr.Error())
+					cancel()
+					return
+				}
+				readyReported.Store(true)
+				go desktop.MarkUpdateReadyAndCleanup(exePath, updateTx)
+				return
+			}
 			readyReported.Store(true)
 			if exePath != "" {
 				go desktop.MarkUpdateReadyAndCleanup(exePath, updateTx)
@@ -163,6 +222,9 @@ func main() {
 		failStartup("LinkPort 托盘初始化失败", platformErr.Error())
 	}
 	if updateTx != "" && !readyReported.Load() {
+		if msg, ok := updateReadyPermErr.Load().(string); ok && msg != "" {
+			failStartup("LinkPort 更新握手失败", msg)
+		}
 		failStartup("LinkPort 启动失败", "本机控制台服务在完成初始化前已退出")
 	}
 
@@ -183,8 +245,9 @@ func main() {
 			os.Exit(1)
 		}
 		if err := desktop.VerifyAppliedUpdate(pending); err != nil {
+			rbErr := desktop.RollbackStagedUpdate(pending)
 			pending.Close()
-			showFatalError("LinkPort 更新失败", fmt.Sprintf("启动前校验新版程序失败（%v），已保留现场并禁止启动。\n\n原版本备份位于：%s", err, pending.Backup))
+			showFatalError("LinkPort 更新失败", formatRollbackNotice("启动前校验新版程序失败："+err.Error(), rbErr, pending.Backup))
 			os.Exit(1)
 		}
 		var args []string

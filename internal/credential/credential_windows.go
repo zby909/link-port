@@ -108,9 +108,3 @@ func dpapiUnprotect(cipher []byte) ([]byte, error) {
 	copy(res, unsafe.Slice(out.Data, out.Size))
 	return res, nil
 }
-
-func zeroBytes(b []byte) {
-	for i := range b {
-		b[i] = 0
-	}
-}

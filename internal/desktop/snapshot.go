@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"encoding/json"
+	"runtime"
 	"slices"
 
 	"linkport/internal/contract"
@@ -107,27 +108,32 @@ func (a *App) buildLocalSnapshot() []byte {
 	slices.Sort(approvedPubIDs)
 
 	snap := map[string]any{
-		"version":            contract.Version,
-		"update":             a.update,
-		"portal":             a.portal,
-		"authenticated":      a.hasInteractive || a.hasDeviceSess,
-		"user":               a.user,
-		"deviceBound":        a.hasDevice,
-		"deviceId":           a.device.DeviceID,
-		"dpapiSupported":     a.credStore.Supported(),
-		"trayMode":           a.trayMode,
-		"paused":             a.paused,
-		"needsLogin":         a.needsLogin,
-		"lastError":          a.lastError,
-		"launchOnStartup":    autoEnabled,
-		"startMinimized":     a.cfg.StartMinimized,
-		"autostartSupported": autoSupported,
-		"logDir":             a.logger.Dir(),
-		"logs":               a.logger.Recent(40),
-		"pubs":               pubs,
-		"visitors":           visitors,
-		"approvedPubIds":     approvedPubIDs,
-		"summary":            a.summaryLocked(),
+		"version":                       contract.Version,
+		"platform":                      runtime.GOOS,
+		"update":                        a.update,
+		"portal":                        a.portal,
+		"authenticated":                 a.hasInteractive || a.hasDeviceSess,
+		"user":                          a.user,
+		"deviceBound":                   a.hasDevice,
+		"deviceId":                      a.device.DeviceID,
+		"persistentCredentialSupported": a.credStore.Supported(),
+		"dpapiSupported":                a.credStore.Supported(),
+		"credClearPending":              a.credClearPending,
+		"credClearStatus":               a.credClearStatus,
+		"credLoadPending":               a.credLoadPending,
+		"credLoadStatus":                a.credLoadStatus,
+		"trayMode":                      a.trayMode,
+		"paused":                        a.paused,
+		"needsLogin":                    a.needsLogin,
+		"lastError":                     a.lastError,
+		"launchOnStartup":               autoEnabled,
+		"autostartSupported":            autoSupported,
+		"logDir":                        a.logger.Dir(),
+		"logs":                          a.logger.Recent(40),
+		"pubs":                          pubs,
+		"visitors":                      visitors,
+		"approvedPubIds":                approvedPubIDs,
+		"summary":                       a.summaryLocked(),
 	}
 	a.mu.Unlock()
 

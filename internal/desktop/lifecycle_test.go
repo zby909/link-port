@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1205,4 +1206,953 @@ func TestAutostartDisableInterleavedWithApprovalSave(t *testing.T) {
 		app.user = "alice@co.test"
 		app.mu.Unlock()
 	}
+}
+
+type flakyCredStore struct {
+	mu           sync.Mutex
+	dev          credential.ProtectedDevice
+	has          bool
+	loadFails    int
+	clearFails   int
+	clearEntered chan struct{}
+	releaseClear chan struct{}
+}
+
+func (f *flakyCredStore) Supported() bool { return true }
+
+func (f *flakyCredStore) Load() (credential.ProtectedDevice, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.loadFails > 0 {
+		f.loadFails--
+		return credential.ProtectedDevice{}, errors.New("keychain temporarily locked")
+	}
+	if !f.has {
+		return credential.ProtectedDevice{}, credential.ErrNotFound
+	}
+	return f.dev, nil
+}
+
+func (f *flakyCredStore) Save(dev credential.ProtectedDevice) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.dev = dev
+	f.has = true
+	return nil
+}
+
+func (f *flakyCredStore) Clear() error {
+	f.mu.Lock()
+	entered := f.clearEntered
+	release := f.releaseClear
+	f.clearEntered = nil
+	f.releaseClear = nil
+	f.mu.Unlock()
+	if entered != nil {
+		close(entered)
+		<-release
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.clearFails > 0 {
+		f.clearFails--
+		return errors.New("keychain delete failed")
+	}
+	f.dev = credential.ProtectedDevice{}
+	f.has = false
+	return nil
+}
+
+func TestCredentialClearDoesNotHoldAppLockAndRetries(t *testing.T) {
+	origDelays := credClearRetryDelays
+	credClearRetryDelays = []time.Duration{20 * time.Millisecond, 40 * time.Millisecond}
+	defer func() { credClearRetryDelays = origDelays }()
+
+	clearEntered := make(chan struct{})
+	releaseClear := make(chan struct{})
+	store := &flakyCredStore{
+		dev: credential.ProtectedDevice{
+			Version:      credential.CurrentVersion,
+			PortalOrigin: "https://portal.example.test",
+			Account:      "alice@co.test",
+			DeviceID:     "dev-1",
+			DeviceToken:  "tok-1",
+		},
+		has:          true,
+		clearFails:   1, // First Clear() fails, background retry #1 succeeds.
+		clearEntered: clearEntered,
+		releaseClear: releaseClear,
+	}
+
+	app := NewApp(Options{
+		PortalURL: "https://portal.example.test",
+		DataDir:   t.TempDir(),
+		CredStore: store,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	app.Start(ctx)
+	defer app.Shutdown()
+
+	logoutDone := make(chan struct{})
+	go func() {
+		defer close(logoutDone)
+		app.Logout(context.Background())
+	}()
+
+	<-clearEntered
+	// While Clear() is blocked in Keychain I/O, app.mu MUST NOT be held!
+	snapDone := make(chan []byte, 1)
+	go func() {
+		snapDone <- app.buildLocalSnapshot()
+	}()
+	select {
+	case <-snapDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("buildLocalSnapshot blocked while credStore.Clear() was running (a.mu was held!)")
+	}
+	close(releaseClear)
+	<-logoutDone
+
+	// First Clear failed -> credClearPending should be true, then cleared by background retry.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		app.mu.Lock()
+		pending := app.credClearPending
+		app.mu.Unlock()
+		if !pending {
+			if _, err := store.Load(); errors.Is(err, credential.ErrNotFound) {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	app.mu.Lock()
+	pending := app.credClearPending
+	app.mu.Unlock()
+	if pending {
+		t.Fatal("expected background retry to clear credClearPending")
+	}
+	if _, err := store.Load(); !errors.Is(err, credential.ErrNotFound) {
+		t.Fatalf("expected credential cleared after background retry, got %v", err)
+	}
+
+	// Verify stale older-gen clearCredStoreForGen NEVER deletes a newer login's saved credential.
+	wantNew := credential.ProtectedDevice{
+		Version:      credential.CurrentVersion,
+		PortalOrigin: "https://portal.example.test",
+		Account:      "bob@co.test",
+		DeviceID:     "dev-2",
+		DeviceToken:  "tok-2",
+	}
+	_ = store.Save(wantNew)
+	app.mu.Lock()
+	staleGen := app.credGen
+	app.credGen++
+	app.mu.Unlock()
+	if err := app.clearCredStoreForGen(staleGen, ""); err != nil {
+		t.Fatalf("stale clearCredStoreForGen returned error: %v", err)
+	}
+	got, err := store.Load()
+	if err != nil || got.DeviceID != "dev-2" {
+		t.Fatalf("stale clear wiped newer credential! got=%+v err=%v", got, err)
+	}
+}
+
+func TestSelfRevokeClearDoesNotHoldAppLockAndRetries(t *testing.T) {
+	origDelays := credClearRetryDelays
+	credClearRetryDelays = []time.Duration{20 * time.Millisecond, 40 * time.Millisecond}
+	defer func() { credClearRetryDelays = origDelays }()
+
+	for _, tc := range []struct {
+		name       string
+		statusCode int
+		respBody   string
+	}{
+		{"http-200", 200, `{"ok":true}`},
+		{"stopped-not-persisted-500", 500, `{"error":"写入磁盘失败","code":"STOPPED_NOT_PERSISTED"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			portal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/login":
+					http.SetCookie(w, &http.Cookie{Name: "sid", Value: "i1", Path: "/"})
+					_, _ = w.Write([]byte(`{"ok":true}`))
+				case "/api/device/issue":
+					_, _ = w.Write([]byte(`{"deviceId":"dev-self","deviceToken":"tok-self"}`))
+				case "/api/device/auth":
+					http.SetCookie(w, &http.Cookie{Name: "sid", Value: "d1", Path: "/"})
+					_, _ = w.Write([]byte(`{"expires":9999999999}`))
+				case "/api/device/revoke":
+					w.WriteHeader(tc.statusCode)
+					_, _ = w.Write([]byte(tc.respBody))
+				default:
+					_, _ = w.Write([]byte(`{"ok":true}`))
+				}
+			}))
+			defer portal.Close()
+
+			clearEntered := make(chan struct{})
+			releaseClear := make(chan struct{})
+			store := &flakyCredStore{
+				clearFails:   1, // First Clear fails, background retry succeeds.
+				clearEntered: clearEntered,
+				releaseClear: releaseClear,
+			}
+			app := NewApp(Options{PortalURL: portal.URL, DataDir: t.TempDir(), CredStore: store})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			app.Start(ctx)
+			defer app.Shutdown()
+
+			rem := true
+			if _, code := app.handleLogin(ctx, contract.Input{Name: "alice@co.test", Password: "password-123456", RememberDevice: &rem}); code != 200 {
+				t.Fatalf("login failed: %d", code)
+			}
+			tok := exchangeTicket(t, app)
+
+			revokeDone := make(chan int, 1)
+			go func() {
+				b, _ := json.Marshal(contract.Input{DeviceID: "dev-self"})
+				req := httptest.NewRequest("POST", "http://127.0.0.1:19010/api/device/revoke", bytes.NewReader(b))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("X-Desk", tok)
+				rec := httptest.NewRecorder()
+				app.ServeHTTP(rec, req)
+				revokeDone <- rec.Code
+			}()
+
+			<-clearEntered
+			// While self-revoke Clear() is blocked, a.mu MUST NOT be held!
+			snapDone := make(chan []byte, 1)
+			go func() { snapDone <- app.buildLocalSnapshot() }()
+			select {
+			case <-snapDone:
+			case <-time.After(1 * time.Second):
+				t.Fatal("buildLocalSnapshot blocked during self-revoke Clear() (a.mu was held!)")
+			}
+			close(releaseClear)
+
+			if gotCode := <-revokeDone; gotCode != tc.statusCode {
+				t.Fatalf("device/revoke code=%d want %d", gotCode, tc.statusCode)
+			}
+
+			// Background retry must finish clearing the credential and clear credClearPending.
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				app.mu.Lock()
+				pending := app.credClearPending
+				app.mu.Unlock()
+				if !pending {
+					if _, err := store.Load(); errors.Is(err, credential.ErrNotFound) {
+						return
+					}
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			t.Fatal("expected background retry to clear credential after self-revoke")
+		})
+	}
+}
+
+func TestLogoutPendingClearSurvivesRestart(t *testing.T) {
+	origDelays := credClearRetryDelays
+	credClearRetryDelays = []time.Duration{20 * time.Millisecond}
+	defer func() { credClearRetryDelays = origDelays }()
+
+	dataDir := t.TempDir()
+	store := &flakyCredStore{
+		dev: credential.ProtectedDevice{
+			Version:      credential.CurrentVersion,
+			PortalOrigin: "https://portal.example.test",
+			Account:      "alice@co.test",
+			DeviceID:     "dev-persist-clear",
+			DeviceToken:  "tok-persist-clear",
+		},
+		has:        true,
+		clearFails: 5, // Fails on logout and all retries during first process lifetime.
+	}
+
+	app1 := NewApp(Options{PortalURL: "https://portal.example.test", DataDir: dataDir, CredStore: store})
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	app1.Start(ctx1)
+	app1.Logout(context.Background())
+
+	// Wait until retries exhaust so credClearStatus transitions to "failed".
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		app1.mu.Lock()
+		st := app1.credClearStatus
+		app1.mu.Unlock()
+		if st == "failed" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	app1.mu.Lock()
+	gotStatus := app1.credClearStatus
+	app1.mu.Unlock()
+	if gotStatus != "failed" {
+		t.Fatalf("expected credClearStatus == failed after retries exhausted, got %q", gotStatus)
+	}
+	cancel1()
+	app1.Shutdown()
+
+	// Simulate Keychain unlocked on restart while old credential is STILL in store.
+	store.mu.Lock()
+	store.clearFails = 0
+	store.mu.Unlock()
+
+	app2 := NewApp(Options{PortalURL: "https://portal.example.test", DataDir: dataDir, CredStore: store})
+	app2.mu.Lock()
+	if app2.hasDevice {
+		app2.mu.Unlock()
+		t.Fatal("restarted App MUST NOT auto-load credential after pending-clear marker was persisted!")
+	}
+	app2.mu.Unlock()
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	app2.Start(ctx2)
+	defer app2.Shutdown()
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := store.Load(); errors.Is(err, credential.ErrNotFound) {
+			app2.mu.Lock()
+			pending := app2.credClearPending
+			app2.mu.Unlock()
+			if !pending {
+				return
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatal("expected restarted App to finish clearing stale credential in background")
+}
+
+type writeThenErrorCredStore struct {
+	mu          sync.Mutex
+	dev         credential.ProtectedDevice
+	has         bool
+	saveErr     error
+	loadErr     error
+	clearErr    error
+	writeOnSave bool
+}
+
+func (s *writeThenErrorCredStore) Supported() bool { return true }
+func (s *writeThenErrorCredStore) Load() (credential.ProtectedDevice, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loadErr != nil {
+		return credential.ProtectedDevice{}, s.loadErr
+	}
+	if !s.has {
+		return credential.ProtectedDevice{}, credential.ErrNotFound
+	}
+	return s.dev, nil
+}
+func (s *writeThenErrorCredStore) Save(dev credential.ProtectedDevice) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.writeOnSave {
+		s.dev = dev
+		s.has = true
+	}
+	return s.saveErr
+}
+func (s *writeThenErrorCredStore) Clear() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.clearErr != nil {
+		return s.clearErr
+	}
+	s.dev = credential.ProtectedDevice{}
+	s.has = false
+	return nil
+}
+
+func TestCredentialSaveWritesThenReturnsError(t *testing.T) {
+	var loginCount atomic.Int32
+	portal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/login":
+			if loginCount.Add(1) > 1 {
+				w.WriteHeader(503)
+				_, _ = w.Write([]byte(`{"error":"fallback unavailable"}`))
+				return
+			}
+			http.SetCookie(w, &http.Cookie{Name: "sid", Value: "i1", Path: "/"})
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/api/device/issue":
+			_, _ = w.Write([]byte(`{"deviceId":"dev-orphan-1","deviceToken":"tok-orphan-1"}`))
+		case "/api/device/auth":
+			http.SetCookie(w, &http.Cookie{Name: "sid", Value: "d1", Path: "/"})
+			_, _ = w.Write([]byte(`{"expires":9999999999}`))
+		default:
+			w.WriteHeader(503)
+		}
+	}))
+	defer portal.Close()
+
+	// Case A: Save writes uncommitted dev-orphan-1 and returns uncertain error;
+	// readback succeeds, Clear fails -> blocked across restart!
+	dataDirA := t.TempDir()
+	storeA := &writeThenErrorCredStore{
+		writeOnSave: true,
+		saveErr:     &credential.WriteError{Uncertain: true, Err: errors.New("readback failed")},
+		clearErr:    errors.New("clear failed"),
+	}
+	appA := NewApp(Options{PortalURL: portal.URL, DataDir: dataDirA, CredStore: storeA})
+	rem := true
+	_, codeA := appA.handleLogin(context.Background(), contract.Input{Name: "alice@co.test", Password: "password-123456", RememberDevice: &rem})
+	if codeA != 500 {
+		t.Fatalf("expected 500 when both Save and fallback fail, got %d", codeA)
+	}
+	appA.Shutdown()
+
+	appA2 := NewApp(Options{PortalURL: portal.URL, DataDir: dataDirA, CredStore: storeA})
+	appA2.mu.Lock()
+	if appA2.hasDevice {
+		appA2.mu.Unlock()
+		t.Fatal("Case A: uncommitted orphan credential MUST NOT auto-load on restart")
+	}
+	appA2.mu.Unlock()
+	appA2.Shutdown()
+
+	// Case B: Save returns uncertain error and probe Load fails while a DIFFERENT valid prior device exists.
+	// Must NOT delete the prior valid device, yet MUST still block dev-orphan-1 if it had landed.
+	loginCount.Store(0)
+	dataDirB := t.TempDir()
+	priorDev := credential.ProtectedDevice{
+		Version:      credential.CurrentVersion,
+		PortalOrigin: portal.URL,
+		Account:      "prior@co.test",
+		DeviceID:     "dev-prior-valid",
+		DeviceToken:  "tok-prior-valid",
+	}
+	storeB := &writeThenErrorCredStore{
+		dev:         priorDev,
+		has:         true,
+		writeOnSave: false,
+		saveErr:     &credential.WriteError{Uncertain: true, Err: errors.New("keychain timeout")},
+		loadErr:     errors.New("keychain temporarily locked"),
+	}
+	appB := NewApp(Options{PortalURL: portal.URL, DataDir: dataDirB, CredStore: storeB})
+	_, codeB := appB.handleLogin(context.Background(), contract.Input{Name: "alice@co.test", Password: "password-123456", RememberDevice: &rem})
+	if codeB != 500 {
+		t.Fatalf("Case B: expected 500, got %d", codeB)
+	}
+	appB.Shutdown()
+
+	storeB.mu.Lock()
+	storeB.loadErr = nil
+	storeB.mu.Unlock()
+	appB2 := NewApp(Options{PortalURL: portal.URL, DataDir: dataDirB, CredStore: storeB})
+	appB2.mu.Lock()
+	if !appB2.hasDevice || appB2.device.DeviceID != "dev-prior-valid" {
+		appB2.mu.Unlock()
+		t.Fatalf("Case B: valid prior device should remain preserved, got hasDevice=%v id=%q", appB2.hasDevice, appB2.device.DeviceID)
+	}
+	appB2.mu.Unlock()
+	appB2.Shutdown()
+}
+
+func TestConcurrentLoginDuringBlockedClear(t *testing.T) {
+	portal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/login":
+			http.SetCookie(w, &http.Cookie{Name: "sid", Value: "i2", Path: "/"})
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/api/device/issue":
+			_, _ = w.Write([]byte(`{"deviceId":"dev-fresh-login","deviceToken":"tok-fresh-login"}`))
+		case "/api/device/auth":
+			http.SetCookie(w, &http.Cookie{Name: "sid", Value: "d2", Path: "/"})
+			_, _ = w.Write([]byte(`{"expires":9999999999}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer portal.Close()
+
+	clearEntered := make(chan struct{})
+	releaseClear := make(chan struct{})
+	store := &flakyCredStore{
+		dev: credential.ProtectedDevice{
+			Version:      credential.CurrentVersion,
+			PortalOrigin: portal.URL,
+			Account:      "old@co.test",
+			DeviceID:     "dev-old",
+			DeviceToken:  "tok-old",
+		},
+		has:          true,
+		clearEntered: clearEntered,
+		releaseClear: releaseClear,
+	}
+
+	app := NewApp(Options{PortalURL: portal.URL, DataDir: t.TempDir(), CredStore: store})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	app.Start(ctx)
+	defer app.Shutdown()
+
+	logoutDone := make(chan struct{})
+	go func() {
+		defer close(logoutDone)
+		app.Logout(context.Background())
+	}()
+	<-clearEntered
+
+	// Start concurrent login while old Clear() is blocked inside credStore.
+	loginDone := make(chan int, 1)
+	go func() {
+		rem := true
+		_, code := app.handleLogin(ctx, contract.Input{Name: "new@co.test", Password: "password-123456", RememberDevice: &rem})
+		loginDone <- code
+	}()
+	time.Sleep(50 * time.Millisecond)
+	close(releaseClear)
+
+	<-logoutDone
+	if code := <-loginDone; code != 200 {
+		t.Fatalf("concurrent login failed: %d", code)
+	}
+	got, err := store.Load()
+	if err != nil || got.DeviceID != "dev-fresh-login" {
+		t.Fatalf("concurrent blocked Clear must never wipe newer login credential: got=%+v err=%v", got, err)
+	}
+}
+
+func TestSavedPortalPersistsAcrossLaunches(t *testing.T) {
+	defer func() { syncDirHook = nil }()
+
+	dir := t.TempDir()
+	if got := LoadSavedPortal(dir); got != "" {
+		t.Fatalf("expected empty saved portal initially, got %q", got)
+	}
+	const want = "https://selfhosted.example.test"
+	if err := SavePreferredPortal(dir, want); err != nil {
+		t.Fatalf("SavePreferredPortal failed: %v", err)
+	}
+	if got := LoadSavedPortal(dir); got != want {
+		t.Fatalf("LoadSavedPortal = %q, want %q", got, want)
+	}
+
+	// Updating Portal must preserve existing ApprovedPubs.
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := loadConfig(cfgPath)
+	cfg.ApprovedPubs["svc1"] = ApprovedPub{ServiceID: "svc1", Portal: want, Account: "a@co.test", LocalPort: 3000}
+	if err := saveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	const want2 = "https://selfhosted2.example.test"
+	if err := SavePreferredPortal(dir, want2); err != nil {
+		t.Fatalf("SavePreferredPortal update failed: %v", err)
+	}
+	cfgAfter := loadConfig(cfgPath)
+	if cfgAfter.Portal != want2 || cfgAfter.ApprovedPubs["svc1"].LocalPort != 3000 {
+		t.Fatalf("SavePreferredPortal lost ApprovedPubs or failed to update: %+v", cfgAfter)
+	}
+
+	// Corrupt / null / empty-object config.json must return an explicit error (never silently overwrite).
+	for _, badBody := range []string{"{not-json", "null", "{}", "[]"} {
+		dirBadJSON := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dirBadJSON, "config.json"), []byte(badBody), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := SavePreferredPortal(dirBadJSON, want); err == nil {
+			t.Fatalf("expected SavePreferredPortal error on %q config.json", badBody)
+		}
+	}
+
+	// config.json as a directory must return an explicit error.
+	dirIsDir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dirIsDir, "config.json"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := SavePreferredPortal(dirIsDir, want); err == nil {
+		t.Fatal("expected SavePreferredPortal error when config.json is a directory")
+	}
+
+	// Directory sync failure must propagate out of SavePreferredPortal.
+	dirSyncFail := t.TempDir()
+	syncDirHook = func(string) error { return os.ErrPermission }
+	err := SavePreferredPortal(dirSyncFail, want)
+	syncDirHook = nil
+	if err == nil {
+		t.Fatal("expected SavePreferredPortal error on syncDirHook failure")
+	}
+}
+
+func TestCredBlockStateFailClosedAndNewLoginMarkerRemovalFailure(t *testing.T) {
+	defer func() { syncDirHook = nil }()
+	origDelays := credClearRetryDelays
+	credClearRetryDelays = []time.Duration{20 * time.Millisecond}
+	defer func() { credClearRetryDelays = origDelays }()
+
+	validDev := credential.ProtectedDevice{
+		Version:      credential.CurrentVersion,
+		PortalOrigin: "https://portal.example.test",
+		Account:      "alice@co.test",
+		DeviceID:     "dev-existing",
+		DeviceToken:  "tok-existing",
+	}
+
+	// 1. Corrupt / null / empty-object cred-state.json MUST fail closed (refuse auto-load of OS credential).
+	for _, badBody := range []string{"{corrupt", "null", "{}", "[]", `{"version":0}`} {
+		dirCorrupt := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dirCorrupt, "cred-state.json"), []byte(badBody), 0600); err != nil {
+			t.Fatal(err)
+		}
+		store1 := &flakyCredStore{dev: validDev, has: true}
+		app1 := NewApp(Options{PortalURL: validDev.PortalOrigin, DataDir: dirCorrupt, CredStore: store1})
+		app1.mu.Lock()
+		if app1.hasDevice || !app1.credClearPending || app1.credClearStatus != "failed" || !app1.needsLogin {
+			app1.mu.Unlock()
+			t.Fatalf("expected fail-closed on %q cred-state.json: hasDev=%v pending=%v status=%q needsLogin=%v",
+				badBody, app1.hasDevice, app1.credClearPending, app1.credClearStatus, app1.needsLogin)
+		}
+		app1.mu.Unlock()
+		app1.Shutdown()
+	}
+
+	// 2. Unreadable cred-state.json (directory) MUST fail closed.
+	dirUnreadable := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dirUnreadable, "cred-state.json"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	store2 := &flakyCredStore{dev: validDev, has: true}
+	app2 := NewApp(Options{PortalURL: validDev.PortalOrigin, DataDir: dirUnreadable, CredStore: store2})
+	app2.mu.Lock()
+	if app2.hasDevice || !app2.credClearPending || app2.credClearStatus != "failed" {
+		app2.mu.Unlock()
+		t.Fatalf("expected fail-closed on directory cred-state.json: hasDev=%v pending=%v status=%q",
+			app2.hasDevice, app2.credClearPending, app2.credClearStatus)
+	}
+	app2.mu.Unlock()
+	app2.Shutdown()
+
+	// 3. New bound login MUST roll back new credential and fall back to unbound
+	// session if removing an old cred-state.json fails (e.g. non-empty directory).
+	portal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/login":
+			http.SetCookie(w, &http.Cookie{Name: "sid", Value: "i-ok", Path: "/"})
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/api/device/issue":
+			_, _ = w.Write([]byte(`{"deviceId":"dev-new-1","deviceToken":"tok-new-1"}`))
+		case "/api/device/auth":
+			http.SetCookie(w, &http.Cookie{Name: "sid", Value: "d-ok", Path: "/"})
+			_, _ = w.Write([]byte(`{"expires":9999999999}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer portal.Close()
+
+	dirBlockedMarker := t.TempDir()
+	markerDir := filepath.Join(dirBlockedMarker, "cred-state.json")
+	if err := os.Mkdir(markerDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(markerDir, "hold"), []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store3 := &flakyCredStore{}
+	app3 := NewApp(Options{PortalURL: portal.URL, DataDir: dirBlockedMarker, CredStore: store3})
+	rem := true
+	_, code3 := app3.handleLogin(context.Background(), contract.Input{Name: "alice@co.test", Password: "password-123456", RememberDevice: &rem})
+	if code3 != 200 {
+		t.Fatalf("expected fallback interactive login 200 when old marker removal fails, got %d", code3)
+	}
+	app3.mu.Lock()
+	bound3 := app3.hasDevice
+	app3.mu.Unlock()
+	if bound3 {
+		t.Fatal("must NOT commit bound device when old cred-state.json removal failed")
+	}
+	if _, err := store3.Load(); !errors.Is(err, credential.ErrNotFound) {
+		t.Fatalf("expected newly saved credential rolled back on marker removal failure, got %v", err)
+	}
+	app3.Shutdown()
+
+	// 4. Clear() succeeds while removing cred-state.json fails once -> retried in background until clean.
+	dirRetryMarker := t.TempDir()
+	if err := saveCredBlockState(filepath.Join(dirRetryMarker, "cred-state.json"), credBlockState{
+		Version:      1,
+		PortalOrigin: validDev.PortalOrigin,
+		PendingClear: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var syncCalls atomic.Int32
+	syncDirHook = func(string) error {
+		if syncCalls.Add(1) == 1 {
+			return os.ErrPermission
+		}
+		return nil
+	}
+	store4 := &flakyCredStore{dev: validDev, has: true}
+	app4 := NewApp(Options{PortalURL: validDev.PortalOrigin, DataDir: dirRetryMarker, CredStore: store4})
+	ctx4, cancel4 := context.WithCancel(context.Background())
+	defer cancel4()
+	app4.Start(ctx4)
+	defer app4.Shutdown()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		app4.mu.Lock()
+		pending := app4.credClearPending
+		app4.mu.Unlock()
+		if !pending {
+			if _, err := os.Stat(filepath.Join(dirRetryMarker, "cred-state.json")); os.IsNotExist(err) {
+				if syncCalls.Load() < 2 {
+					t.Fatalf("expected second syncDirPath call on retry after unlink+sync failure, got %d", syncCalls.Load())
+				}
+				return
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatal("expected background retry to finish removing cred-state.json after transient sync error")
+}
+
+func TestNewLoginMarkerRemovalAndRollbackClearFailureBlocksNewDevice(t *testing.T) {
+	defer func() { syncDirHook = nil }()
+
+	var loginCalls atomic.Int32
+	portal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/login":
+			// First login succeeds; fallback unbound login MUST fail with 503 so
+			// handleLogin exits directly from the rollback path without reaching
+			// clearCredStoreForGen.
+			if loginCalls.Add(1) > 1 {
+				w.WriteHeader(503)
+				_, _ = w.Write([]byte(`{"error":"fallback unavailable"}`))
+				return
+			}
+			http.SetCookie(w, &http.Cookie{Name: "sid", Value: "i-ok", Path: "/"})
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/api/device/issue":
+			_, _ = w.Write([]byte(`{"deviceId":"dev-double-fail","deviceToken":"tok-double-fail"}`))
+		case "/api/device/auth":
+			http.SetCookie(w, &http.Cookie{Name: "sid", Value: "d-ok", Path: "/"})
+			_, _ = w.Write([]byte(`{"expires":9999999999}`))
+		default:
+			w.WriteHeader(503)
+		}
+	}))
+	defer portal.Close()
+
+	dir := t.TempDir()
+	// Pre-existing pending clear marker; first syncDir (during removal) fails,
+	// AND credStore.Clear() rollback fails, AND fallback login returns 503 ->
+	// handleLogin itself must immediately write PendingClear + dev-double-fail
+	// into cred-state.json before releasing credMu!
+	markerPath := filepath.Join(dir, "cred-state.json")
+	if err := saveCredBlockState(markerPath, credBlockState{
+		Version:      1,
+		PortalOrigin: portal.URL,
+		PendingClear: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var syncN atomic.Int32
+	syncDirHook = func(string) error {
+		if syncN.Add(1) == 1 {
+			return os.ErrPermission
+		}
+		return nil
+	}
+	store := &writeThenErrorCredStore{
+		writeOnSave: true,
+		clearErr:    errors.New("keychain locked during rollback"),
+	}
+	app1 := NewApp(Options{PortalURL: portal.URL, DataDir: dir, CredStore: store})
+	rem := true
+	_, code := app1.handleLogin(context.Background(), contract.Input{Name: "alice@co.test", Password: "password-123456", RememberDevice: &rem})
+	if code != 500 {
+		t.Fatalf("expected 500 when marker removal, rollback Clear, and fallback login all fail, got %d", code)
+	}
+	app1.Shutdown()
+
+	// Directly assert cred-state.json contains PendingClear=true and dev-double-fail.
+	st, err := loadCredBlockState(markerPath)
+	if err != nil {
+		t.Fatalf("expected valid cred-state.json written on double failure, got err=%v", err)
+	}
+	if !st.PendingClear || !st.isBlocked("dev-double-fail") {
+		t.Fatalf("expected PendingClear=true and dev-double-fail blocked, got %+v", st)
+	}
+
+	// Restart: cred-state.json MUST block dev-double-fail from auto-loading!
+	store.mu.Lock()
+	store.clearErr = nil
+	store.mu.Unlock()
+	app2 := NewApp(Options{PortalURL: portal.URL, DataDir: dir, CredStore: store})
+	app2.mu.Lock()
+	if app2.hasDevice {
+		app2.mu.Unlock()
+		t.Fatal("double-failure uncommitted device MUST NOT auto-load on restart")
+	}
+	app2.mu.Unlock()
+	app2.Shutdown()
+
+	// Cross-portal fail-closed check: corrupt cred-state.json merged during an
+	// uncertain write on Portal B must keep global PortalOrigin=="" and
+	// PendingClear=true so switching back to Portal A stays blocked!
+	dirCross := t.TempDir()
+	crossMarker := filepath.Join(dirCross, "cred-state.json")
+	if err := os.WriteFile(crossMarker, []byte("{corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := mergeCredBlockState(crossMarker, "https://portal-b.example.test", "dev-b", false); err != nil {
+		t.Fatalf("mergeCredBlockState on corrupt prior marker failed: %v", err)
+	}
+	stCross, err := loadCredBlockState(crossMarker)
+	if err != nil || !stCross.PendingClear || stCross.PortalOrigin != "" || !stCross.isBlocked("dev-b") {
+		t.Fatalf("expected global fail-closed block across portals, got st=%+v err=%v", stCross, err)
+	}
+	storeA := &flakyCredStore{
+		dev: credential.ProtectedDevice{
+			Version:      credential.CurrentVersion,
+			PortalOrigin: "https://portal-a.example.test",
+			Account:      "alice@a.test",
+			DeviceID:     "dev-a",
+			DeviceToken:  "tok-a",
+		},
+		has: true,
+	}
+	appA := NewApp(Options{PortalURL: "https://portal-a.example.test", DataDir: dirCross, CredStore: storeA})
+	appA.mu.Lock()
+	if appA.hasDevice {
+		appA.mu.Unlock()
+		t.Fatal("cross-portal global PendingClear MUST block auto-load on Portal A")
+	}
+	appA.mu.Unlock()
+	appA.Shutdown()
+
+	// Cross-portal global scope preserved through retryCredLoadLoop + failing Clear().
+	origLoadDelays := credLoadRetryDelays
+	origClearDelays := credClearRetryDelays
+	credLoadRetryDelays = []time.Duration{15 * time.Millisecond}
+	credClearRetryDelays = []time.Duration{15 * time.Millisecond}
+	defer func() {
+		credLoadRetryDelays = origLoadDelays
+		credClearRetryDelays = origClearDelays
+	}()
+
+	dirGlobalRetry := t.TempDir()
+	globalMarker := filepath.Join(dirGlobalRetry, "cred-state.json")
+	if err := mergeCredBlockState(globalMarker, "https://portal-a.example.test", "dev-a", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := mergeCredBlockState(globalMarker, "https://portal-b.example.test", "dev-b", false); err != nil {
+		t.Fatal(err)
+	}
+	storeB := &flakyCredStore{
+		dev: credential.ProtectedDevice{
+			Version:      credential.CurrentVersion,
+			PortalOrigin: "https://portal-b.example.test",
+			Account:      "bob@b.test",
+			DeviceID:     "dev-b",
+			DeviceToken:  "tok-b",
+		},
+		has:        true,
+		loadFails:  1, // Fail at NewApp, unlock on first retryCredLoadLoop attempt.
+		clearFails: 5, // Clear fails during retry -> must preserve global PortalOrigin=="".
+	}
+	appB := NewApp(Options{PortalURL: "https://portal-b.example.test", DataDir: dirGlobalRetry, CredStore: storeB})
+	ctxB, cancelB := context.WithCancel(context.Background())
+	appB.Start(ctxB)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		stB, err := loadCredBlockState(globalMarker)
+		if err == nil && stB.PendingClear {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cancelB()
+	appB.Shutdown()
+
+	stAfterB, err := loadCredBlockState(globalMarker)
+	if err != nil || !stAfterB.PendingClear || stAfterB.PortalOrigin != "" {
+		t.Fatalf("expected global PortalOrigin==\"\" and PendingClear=true preserved after retryCredLoadLoop, got st=%+v err=%v", stAfterB, err)
+	}
+	appAFromGlobal := NewApp(Options{PortalURL: "https://portal-a.example.test", DataDir: dirGlobalRetry, CredStore: storeA})
+	appAFromGlobal.mu.Lock()
+	if appAFromGlobal.hasDevice {
+		appAFromGlobal.mu.Unlock()
+		t.Fatal("Portal A must remain blocked after Portal B retryCredLoadLoop failed Clear")
+	}
+	appAFromGlobal.mu.Unlock()
+	appAFromGlobal.Shutdown()
+
+	// Capacity overflow (>16 blocked IDs across portals with forcePendingClear=false)
+	// must escalate to conservative global PendingClear=true so earliest evicted ID is never unblocked.
+	dirOverflow := t.TempDir()
+	overflowMarker := filepath.Join(dirOverflow, "cred-state.json")
+	for i := 0; i < maxBlockedCredIDs; i++ {
+		if err := mergeCredBlockState(overflowMarker, "https://portal-a.example.test", fmt.Sprintf("dev-a-%02d", i), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := mergeCredBlockState(overflowMarker, "https://portal-b.example.test", "dev-b-overflow", false); err != nil {
+		t.Fatal(err)
+	}
+	stOver, err := loadCredBlockState(overflowMarker)
+	if err != nil || !stOver.PendingClear || stOver.PortalOrigin != "" {
+		t.Fatalf("expected capacity overflow to escalate to global PendingClear=true, got st=%+v err=%v", stOver, err)
+	}
+}
+
+func TestCredentialStartupLoadRetryWhenTemporarilyLocked(t *testing.T) {
+	origDelays := credLoadRetryDelays
+	credLoadRetryDelays = []time.Duration{20 * time.Millisecond, 40 * time.Millisecond}
+	defer func() { credLoadRetryDelays = origDelays }()
+
+	store := &flakyCredStore{
+		dev: credential.ProtectedDevice{
+			Version:      credential.CurrentVersion,
+			PortalOrigin: "https://portal.example.test",
+			Account:      "alice@co.test",
+			DeviceID:     "dev-mac-retry",
+			DeviceToken:  "tok-mac-retry",
+		},
+		has:       true,
+		loadFails: 1, // Fail once at NewApp, succeed on first retry in Start().
+	}
+
+	app := NewApp(Options{
+		PortalURL: "https://portal.example.test",
+		DataDir:   t.TempDir(),
+		CredStore: store,
+	})
+	app.mu.Lock()
+	initialPending := app.credLoadPending
+	initialHasDev := app.hasDevice
+	app.mu.Unlock()
+	if !initialPending || initialHasDev {
+		t.Fatalf("expected credLoadPending=true and hasDevice=false initially, got pending=%v hasDev=%v", initialPending, initialHasDev)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	app.Start(ctx)
+	defer app.Shutdown()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		app.mu.Lock()
+		ok := app.hasDevice && !app.credLoadPending && app.device.DeviceID == "dev-mac-retry"
+		app.mu.Unlock()
+		if ok {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatal("expected background startup load retry to load credential after keychain unlock")
 }

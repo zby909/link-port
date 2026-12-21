@@ -8,7 +8,7 @@ import (
 )
 
 // Version is the single source of truth for both portal and desktop releases.
-const Version = "3.3.0"
+const Version = "3.4.0"
 
 var strictSemverPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$`)
 

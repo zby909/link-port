@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"debug/elf"
+	"debug/macho"
 	"debug/pe"
 	"encoding/hex"
 	"encoding/json"
@@ -216,7 +217,12 @@ func isLowerHex64(s string) bool {
 }
 
 func supportsSelfUpdatePlatform(platform string) bool {
-	return platform == "windows-amd64" || platform == "linux-amd64"
+	switch platform {
+	case "windows-amd64", "linux-amd64", "darwin-arm64", "darwin-amd64":
+		return true
+	default:
+		return false
+	}
 }
 
 func expectedAssetNames(platform string) (file, binary string) {
@@ -810,9 +816,78 @@ func validateBinaryHeader(f *os.File, platform string) error {
 			return errors.New("新版程序 CPU 架构不匹配（需要 linux-amd64）")
 		}
 		return nil
+	case "darwin-arm64":
+		return validateMachOHeader(f, macho.CpuArm64, platform)
+	case "darwin-amd64":
+		return validateMachOHeader(f, macho.CpuAmd64, platform)
 	default:
 		return errors.New("当前平台暂不支持自动替换")
 	}
+}
+
+func validateMachOHeader(f *os.File, wantCPU macho.Cpu, platform string) error {
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() < 32 {
+		return errors.New("新版程序文件无效（无法读取 Mach-O 大小）")
+	}
+	fileSize := uint64(info.Size())
+
+	mf, err := macho.NewFile(f)
+	if err != nil {
+		return errors.New("新版程序文件头格式无效（非合法 Mach-O 可执行文件）")
+	}
+	defer mf.Close()
+	if mf.Magic != macho.Magic64 || mf.Type != macho.TypeExec || mf.Ncmd == 0 {
+		return errors.New("新版程序文件头格式无效（非 64 位 Mach-O 可执行文件）")
+	}
+	if mf.Cpu != wantCPU {
+		return fmt.Errorf("新版程序 CPU 架构不匹配（需要 %s）", platform)
+	}
+	const (
+		lcUnixThread    = 0x5
+		lcCodeSignature = 0x1d
+		lcMain          = 0x80000028
+	)
+	var hasText, hasEntry, hasCodeSig bool
+	for _, load := range mf.Loads {
+		if seg, ok := load.(*macho.Segment); ok && seg.Name == "__TEXT" {
+			if seg.Filesz > 0 && seg.Offset <= fileSize && seg.Filesz <= fileSize-seg.Offset {
+				hasText = true
+			}
+		}
+		raw := load.Raw()
+		if len(raw) >= 4 {
+			cmd := mf.ByteOrder.Uint32(raw[:4])
+			switch cmd {
+			case lcMain:
+				if len(raw) >= 24 {
+					entryOff := mf.ByteOrder.Uint64(raw[8:16])
+					if entryOff > 0 && entryOff < fileSize {
+						hasEntry = true
+					}
+				}
+			case lcUnixThread:
+				if len(raw) >= 16 {
+					hasEntry = true
+				}
+			case lcCodeSignature:
+				if len(raw) >= 16 {
+					dataOff := uint64(mf.ByteOrder.Uint32(raw[8:12]))
+					dataSize := uint64(mf.ByteOrder.Uint32(raw[12:16]))
+					if dataSize > 0 && dataOff <= fileSize && dataSize <= fileSize-dataOff {
+						hasCodeSig = true
+					}
+				}
+			}
+		}
+	}
+	if !hasText || !hasEntry {
+		return errors.New("新版程序文件结构不完整（缺少合法 __TEXT 段或程序入口指令）")
+	}
+	if wantCPU == macho.CpuArm64 && !hasCodeSig {
+		return errors.New("新版 macOS Apple Silicon 程序缺少合法代码签名段（LC_CODE_SIGNATURE）")
+	}
+	return nil
 }
 
 func (a *App) triggerUpdateCheck() {

@@ -14,24 +14,302 @@ import (
 	"linkport/internal/credential"
 )
 
-var errAuthTransient = errors.New("transient auth error")
+var (
+	errAuthTransient     = errors.New("transient auth error")
+	credClearRetryDelays = []time.Duration{3 * time.Second, 8 * time.Second, 20 * time.Second}
+	credLoadRetryDelays  = []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second, 20 * time.Second}
+)
+
+// clearCredStoreForGen clears persisted OS device credentials strictly outside
+// a.mu (serialized under a.credMu) only if auth/credential generation gen is
+// still current so an older logout/revoke can never wipe a newer login's token.
+// On failure, it persists a non-secret pending-clear intent (cred-state.json)
+// so restarts never auto-restore the cleared identity, and runs bounded retries.
+func (a *App) clearCredStoreForGen(gen uint64, blockedDevID string) error {
+	a.credMu.Lock()
+	a.mu.Lock()
+	stale := a.credGen != gen
+	a.mu.Unlock()
+	if stale {
+		a.credMu.Unlock()
+		return nil
+	}
+	clearErr := a.credStore.Clear()
+	var persistMarkerErr error
+	if clearErr == nil {
+		if err := saveCredBlockState(a.credStatePath, credBlockState{Version: 1}); err != nil {
+			persistMarkerErr = err
+		}
+	} else {
+		if err := mergeCredBlockState(a.credStatePath, a.portal, blockedDevID, true); err != nil {
+			persistMarkerErr = err
+		}
+	}
+
+	retErr := clearErr
+	if retErr == nil && persistMarkerErr != nil {
+		retErr = persistMarkerErr
+	}
+
+	shouldRetry := false
+	a.mu.Lock()
+	if a.credGen == gen {
+		if clearErr == nil && persistMarkerErr == nil {
+			a.credClearPending = false
+			a.credClearStatus = ""
+			if strings.HasPrefix(a.lastError, "本机") || strings.HasPrefix(a.lastError, "警告：本机") || strings.HasPrefix(a.lastError, "上次退出或解绑") || strings.HasPrefix(a.lastError, "检测到未提交或已解绑") {
+				a.lastError = ""
+			}
+		} else {
+			a.credClearPending = true
+			shouldRetry = !a.shuttingDown && a.bgCtx != nil
+			if shouldRetry {
+				a.credClearStatus = "retrying"
+			} else {
+				a.credClearStatus = "failed"
+			}
+			if clearErr == nil && persistMarkerErr != nil {
+				a.lastError = "本机设备凭据已清除，但移除防恢复标记失败（" + persistMarkerErr.Error() + "），后台正在重试"
+			} else if persistMarkerErr != nil {
+				a.lastError = "警告：本机设备凭据清除失败且无法写入防恢复标记（" + persistMarkerErr.Error() + "），请解锁钥匙串后再次退出登录，或在重启前确认设备已解绑"
+			} else if a.lastError == "" || strings.HasPrefix(a.lastError, "上次退出或解绑") || strings.HasPrefix(a.lastError, "检测到未提交或已解绑") {
+				if shouldRetry {
+					a.lastError = "本机设备凭据清除尚未确认（" + clearErr.Error() + "），后台正在重试"
+				} else {
+					a.lastError = "本机设备凭据清除失败（" + clearErr.Error() + "），请解锁系统钥匙串后再次退出登录"
+				}
+			}
+		}
+	} else {
+		retErr = nil
+	}
+	a.mu.Unlock()
+	a.credMu.Unlock()
+
+	if persistMarkerErr != nil {
+		a.logger.Logf("警告：更新本地凭据防恢复标记失败：%v", persistMarkerErr)
+	}
+	if shouldRetry {
+		a.scheduleCredClearRetry(gen, blockedDevID)
+	}
+	return retErr
+}
+
+func (a *App) scheduleCredClearRetry(gen uint64, blockedDevID string) {
+	a.startBackground(func() {
+		a.mu.Lock()
+		ctx := a.bgCtx
+		a.mu.Unlock()
+		if ctx == nil {
+			return
+		}
+		for _, delay := range credClearRetryDelays {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			a.credMu.Lock()
+			a.mu.Lock()
+			stillCurrent := !a.shuttingDown && a.credGen == gen && a.credClearPending
+			a.mu.Unlock()
+			if !stillCurrent {
+				a.credMu.Unlock()
+				return
+			}
+			err := a.credStore.Clear()
+			var markerErr error
+			if err == nil {
+				markerErr = saveCredBlockState(a.credStatePath, credBlockState{Version: 1})
+			} else {
+				markerErr = mergeCredBlockState(a.credStatePath, a.portal, blockedDevID, true)
+			}
+			done := false
+			a.mu.Lock()
+			if a.credGen == gen && err == nil && markerErr == nil {
+				a.credClearPending = false
+				a.credClearStatus = ""
+				if strings.HasPrefix(a.lastError, "本机") || strings.HasPrefix(a.lastError, "警告：本机") || strings.HasPrefix(a.lastError, "上次退出或解绑") || strings.HasPrefix(a.lastError, "检测到未提交或已解绑") {
+					a.lastError = ""
+				}
+				done = true
+			} else if a.credGen != gen {
+				done = true
+			}
+			a.mu.Unlock()
+			a.credMu.Unlock()
+			if err == nil && markerErr == nil {
+				if done {
+					a.logger.Logf("后台重试已成功清除本机设备凭据并同步防恢复标记")
+					a.notifySummary()
+				}
+				return
+			}
+			if err != nil {
+				a.logger.Logf("警告：后台重试清除本机设备凭据仍失败：%v（防恢复标记写入错误=%v）", err, markerErr)
+			} else {
+				a.logger.Logf("警告：后台重试移除防恢复标记仍失败：%v", markerErr)
+			}
+		}
+		// Exhausted retries: transition status from "retrying" to "failed" so UI
+		// stops claiming retries are still active and instructs user action.
+		changed := false
+		a.mu.Lock()
+		if !a.shuttingDown && a.credGen == gen && a.credClearPending {
+			a.credClearStatus = "failed"
+			a.lastError = "本机加密设备凭据自动清除或状态同步重试已失败，请解锁系统钥匙串后再次退出登录，或在控制台确认设备已解绑"
+			changed = true
+		}
+		a.mu.Unlock()
+		if changed {
+			a.notifySummary()
+		}
+	})
+}
+
+func (a *App) retryCredLoadLoop(ctx context.Context) {
+	for _, delay := range credLoadRetryDelays {
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		a.credMu.Lock()
+		a.mu.Lock()
+		need := !a.shuttingDown && a.credLoadPending && !a.hasDevice && !a.hasInteractive
+		portal := a.portal
+		curCredGen := a.credGen
+		a.mu.Unlock()
+		if !need {
+			a.credMu.Unlock()
+			return
+		}
+		blockState, blockErr := loadCredBlockState(a.credStatePath)
+		if blockErr != nil {
+			a.mu.Lock()
+			if a.credGen == curCredGen {
+				a.credLoadPending = false
+				a.credLoadStatus = "failed"
+				a.credClearPending = true
+				a.credClearStatus = "failed"
+				a.needsLogin = true
+				a.lastError = "本机凭据防恢复状态文件异常（" + blockErr.Error() + "），已禁止自动恢复设备登录，请重新登录"
+			}
+			a.mu.Unlock()
+			a.credMu.Unlock()
+			a.notifySummary()
+			return
+		}
+		blockForThisPortal := blockState.PortalOrigin == "" || strings.EqualFold(strings.TrimRight(blockState.PortalOrigin, "/"), portal)
+		if blockState.PendingClear && blockForThisPortal {
+			a.mu.Lock()
+			if a.credGen == curCredGen {
+				a.credLoadPending = false
+				a.credLoadStatus = ""
+			}
+			a.mu.Unlock()
+			a.credMu.Unlock()
+			a.notifySummary()
+			return
+		}
+
+		dev, err := a.credStore.Load()
+		var loaded, blockedFound, stop bool
+		a.mu.Lock()
+		if a.shuttingDown || !a.credLoadPending || a.hasDevice || a.hasInteractive || a.credGen != curCredGen {
+			stop = true
+		} else if err == nil {
+			a.credLoadPending = false
+			a.credLoadStatus = ""
+			stop = true
+			if strings.EqualFold(strings.TrimRight(dev.PortalOrigin, "/"), portal) {
+				if blockForThisPortal && blockState.isBlocked(dev.DeviceID) {
+					a.credClearPending = true
+					a.credClearStatus = "retrying"
+					a.lastError = "检测到未提交或已解绑的残留本机设备凭据，已禁止自动恢复并将在后台清理"
+					blockedFound = true
+				} else {
+					a.device = dev
+					a.hasDevice = true
+					a.user = dev.Account
+					a.needsLogin = false
+					a.lastError = ""
+					loaded = true
+				}
+			} else {
+				a.lastError = ""
+				a.logger.Logf("检测到控制台地址变化（原 %s -> 现 %s），忽略旧设备凭据", dev.PortalOrigin, portal)
+			}
+		} else if errors.Is(err, credential.ErrNotFound) {
+			a.credLoadPending = false
+			a.credLoadStatus = ""
+			a.lastError = ""
+			stop = true
+		}
+		a.mu.Unlock()
+		if blockedFound {
+			if perr := mergeCredBlockState(a.credStatePath, portal, dev.DeviceID, true); perr != nil {
+				a.logger.Logf("错误：后台重试发现已阻断设备（%s）后更新待清理标记失败：%v", dev.DeviceID, perr)
+			}
+		}
+		a.credMu.Unlock()
+
+		if blockedFound {
+			a.logger.Logf("警告：后台重试加载时发现已阻断的设备（%s），已拒绝加载并触发清理", dev.DeviceID)
+			_ = a.clearCredStoreForGen(curCredGen, dev.DeviceID)
+			a.notifySummary()
+			return
+		}
+		if loaded {
+			a.logger.Logf("后台重试已加载受保护的本机设备凭据（账号 %s）", dev.Account)
+			a.notifySummary()
+			a.TriggerReconcile()
+			return
+		}
+		if stop {
+			a.notifySummary()
+			return
+		}
+	}
+	a.mu.Lock()
+	if !a.shuttingDown && a.credLoadPending && !a.hasDevice && !a.hasInteractive {
+		a.credLoadPending = false
+		a.credLoadStatus = "failed"
+		a.needsLogin = true
+		a.lastError = "无法解锁本机加密凭据，请重新登录"
+	}
+	a.mu.Unlock()
+	a.notifySummary()
+}
 
 // revokeLocalAuthGen atomically invalidates auth generation gen when the server
 // reports a terminal revocation (MEMBER_REVOKED / DEVICE_REVOKED / DEVICE_EXPIRED),
 // detaching all active tunnels of that generation inside a.mu so a concurrent
-// newer login's jobs can never be stopped.
+// newer login's jobs can never be stopped. Active tunnels are torn down FIRST
+// outside a.mu, before update cleanup or slow OS credential I/O.
 func (a *App) revokeLocalAuthGen(gen uint64, code, errMsg string) bool {
 	a.mu.Lock()
 	if a.authGen != gen {
 		a.mu.Unlock()
 		return false
 	}
+	oldDevID := a.device.DeviceID
 	a.authGen++
+	a.credGen++
+	myCredGen := a.credGen
 	a.nextLoginSeq++
 	a.committedLoginSeq = a.nextLoginSeq
 	a.hasDevice = false
 	a.hasDeviceSess = false
 	a.hasInteractive = false
+	a.credLoadPending = false
+	a.credLoadStatus = ""
+	a.credClearPending = false
+	a.credClearStatus = ""
 	a.device = credential.ProtectedDevice{}
 	a.deviceSessExpires = 0
 	a.deviceClient = newTrackingHTTPClient(&a.devCookieGen)
@@ -42,18 +320,71 @@ func (a *App) revokeLocalAuthGen(gen uint64, code, errMsg string) bool {
 	clear(a.suppressedVis)
 	stalePubs, staleVis := a.detachAllJobsLocked()
 	updateCancel, abortedPending := a.cancelPendingUpdateLocked()
-	clearErr := a.credStore.Clear()
 	a.mu.Unlock()
 
 	if updateCancel != nil {
 		updateCancel()
 	}
-	cleanupAbortedPendingUpdate(abortedPending)
-	if clearErr != nil {
-		a.logger.Logf("警告：清除本地设备凭据失败：%v", clearErr)
-	}
 	a.logger.Logf("设备或账号授权已失效（%s），已清除本地会话并停止全部隧道，请重新登录", code)
 	a.stopDetachedJobs(stalePubs, staleVis, nil, false)
+	cleanupAbortedPendingUpdate(abortedPending)
+	if clearErr := a.clearCredStoreForGen(myCredGen, oldDevID); clearErr != nil {
+		a.logger.Logf("警告：清除本地设备凭据失败：%v", clearErr)
+	}
+	a.notifySummary()
+	return true
+}
+
+// revokeSelfDevice handles manual self-revocation from the desktop console's
+// device/revoke endpoint (HTTP 200 or 500 STOPPED_NOT_PERSISTED) using the exact
+// same lock-free tear-down and generation-scoped credential clear pipeline as
+// terminal revocation and logout.
+func (a *App) revokeSelfDevice(preAuthGen uint64, targetID, persistErrMsg string) bool {
+	if targetID == "" {
+		return false
+	}
+	a.mu.Lock()
+	if a.authGen != preAuthGen || !a.hasDevice || targetID != a.device.DeviceID {
+		a.mu.Unlock()
+		return false
+	}
+	a.authGen++
+	a.credGen++
+	myCredGen := a.credGen
+	a.nextLoginSeq++
+	a.committedLoginSeq = a.nextLoginSeq
+	a.hasDevice = false
+	a.hasDeviceSess = false
+	a.hasInteractive = false
+	a.credLoadPending = false
+	a.credLoadStatus = ""
+	a.credClearPending = false
+	a.credClearStatus = ""
+	a.device = credential.ProtectedDevice{}
+	a.deviceSessExpires = 0
+	a.deviceClient = newTrackingHTTPClient(&a.devCookieGen)
+	a.interactiveClient = newTrackingHTTPClient(&a.intCookieGen)
+	a.needsLogin = true
+	if persistErrMsg != "" {
+		a.lastError = persistErrMsg
+	}
+	clear(a.suppressedPub)
+	clear(a.suppressedVis)
+	stalePubs, staleVis := a.detachAllJobsLocked()
+	updateCancel, abortedPending := a.cancelPendingUpdateLocked()
+	a.mu.Unlock()
+
+	if updateCancel != nil {
+		updateCancel()
+	}
+	a.stopDetachedJobs(stalePubs, staleVis, nil, false)
+	cleanupAbortedPendingUpdate(abortedPending)
+	if clearErr := a.clearCredStoreForGen(myCredGen, targetID); clearErr != nil {
+		a.logger.Logf("警告：清除已撤销设备的本地凭据失败：%v", clearErr)
+	}
+	if persistErrMsg != "" {
+		a.logger.Logf("警告：当前设备已在服务端内存切断并执行本机凭据清理，但服务端持久化失败（%s）", persistErrMsg)
+	}
 	a.notifySummary()
 	return true
 }
@@ -181,6 +512,8 @@ func (a *App) logoutWithCaller(ctx context.Context, callerToken string) (newToke
 	now := time.Now().Unix()
 	a.mu.Lock()
 	a.authGen++
+	a.credGen++
+	myCredGen := a.credGen
 	a.nextLoginSeq++
 	a.committedLoginSeq = a.nextLoginSeq
 	devID := a.device.DeviceID
@@ -193,6 +526,10 @@ func (a *App) logoutWithCaller(ctx context.Context, callerToken string) (newToke
 	a.hasDevice = false
 	a.hasDeviceSess = false
 	a.hasInteractive = false
+	a.credLoadPending = false
+	a.credLoadStatus = ""
+	a.credClearPending = false
+	a.credClearStatus = ""
 	a.device = credential.ProtectedDevice{}
 	a.user = ""
 	a.needsLogin = false
@@ -211,19 +548,18 @@ func (a *App) logoutWithCaller(ctx context.Context, callerToken string) (newToke
 
 	updateCancel, abortedPending := a.cancelPendingUpdateLocked()
 	pubs, visitors := a.detachAllJobsLocked()
-	clearErr = a.credStore.Clear()
 	a.mu.Unlock()
 
 	if updateCancel != nil {
 		updateCancel()
 	}
-	cleanupAbortedPendingUpdate(abortedPending)
 
 	releaseClient := devClient
 	if !hadDevSess {
 		releaseClient = intClient
 	}
 	a.stopDetachedJobs(pubs, visitors, releaseClient, true)
+	cleanupAbortedPendingUpdate(abortedPending)
 	if hasDev && devID != "" {
 		a.revokeRemoteDevice(ctx, devID, devClient, hadDevSess, intClient, hadInt)
 	}
@@ -237,6 +573,7 @@ func (a *App) logoutWithCaller(ctx context.Context, callerToken string) (newToke
 		a.postWithClient(rctx, devClient, "logout", contract.Input{})
 		cancel()
 	}
+	clearErr = a.clearCredStoreForGen(myCredGen, devID)
 	if clearErr != nil {
 		a.logger.Logf("已退出登录，但清除本机设备凭据失败：%v", clearErr)
 	} else {
@@ -327,29 +664,75 @@ func (a *App) handleLogin(ctx context.Context, in contract.Input) ([]byte, int) 
 		}
 	}
 
-	// Atomically persist DPAPI credential (if binding a device) and install the
-	// new session only if no newer login, logout, revoke, or shutdown superseded
-	// this request while it was in flight.
+	// Persist OS device credential strictly outside a.mu (under a.credMu) and
+	// install the new session only if no newer login, logout, revoke, or
+	// shutdown superseded this request while it was in flight.
 	var failedBoundDevID string
 	var failedBoundDevClient *http.Client
 	var failedBoundIntClient *http.Client
 	var saveErr error
 
-	a.mu.Lock()
-	if a.shuttingDown || mySeq <= a.committedLoginSeq {
-		a.mu.Unlock()
-		a.discardOrphanLogin(devBound, issuedDev.DeviceID, devClient, candidate)
-		return rejectedCode(409, contract.CodeTxConflict, "登录状态已变更，请重试")
-	}
+	holdingCredMu := false
 	if devBound {
-		if err := a.credStore.Save(issuedDev); err != nil {
+		a.credMu.Lock()
+		a.mu.Lock()
+		superseded := a.shuttingDown || mySeq <= a.committedLoginSeq
+		a.mu.Unlock()
+		if superseded {
+			a.credMu.Unlock()
+			a.discardOrphanLogin(true, issuedDev.DeviceID, devClient, candidate)
+			return rejectedCode(409, contract.CodeTxConflict, "登录状态已变更，请重试")
+		}
+		persistErr := a.credStore.Save(issuedDev)
+		if persistErr == nil {
+			// Clear any stale PendingClear / BlockedIDs marker BEFORE committing
+			// the new bound device. If clearing the old marker fails (including
+			// unlink-succeeded / syncDir-failed), roll back the newly written
+			// credential; if Clear() rollback also fails, write a fail-closed
+			// block marker for issuedDev BEFORE releasing credMu.
+			if merr := saveCredBlockState(a.credStatePath, credBlockState{Version: 1}); merr != nil {
+				persistErr = fmt.Errorf("移除旧凭据防恢复标记失败：%w", merr)
+				if cerr := a.credStore.Clear(); cerr != nil {
+					if perr := mergeCredBlockState(a.credStatePath, a.portal, issuedDev.DeviceID, true); perr != nil {
+						a.logger.Logf("错误：移除旧防恢复标记失败后回滚新设备凭据（%s）失败（%v），且补写防恢复阻断标记失败（%v）", issuedDev.DeviceID, cerr, perr)
+					} else {
+						a.logger.Logf("警告：移除旧防恢复标记失败后回滚新设备凭据（%s）失败（%v），已补写防恢复阻断标记", issuedDev.DeviceID, cerr)
+					}
+				}
+			}
+		} else {
+			// Save failed — inspect while STILL holding a.credMu so we handle
+			// uncertain writes (e.g. Keychain write succeeded before readback
+			// failed) without either leaving an uncommitted orphan credential
+			// auto-loadable OR blindly deleting a valid previous device.
+			cur, lerr := a.credStore.Load()
+			if lerr == nil && cur.DeviceID == issuedDev.DeviceID {
+				// The uncommitted credential actually landed in the store; try to clear it.
+				if cerr := a.credStore.Clear(); cerr != nil {
+					if perr := mergeCredBlockState(a.credStatePath, a.portal, issuedDev.DeviceID, true); perr != nil {
+						a.logger.Logf("错误：回滚未提交设备凭据（%s）失败（%v），且写入防恢复阻断标记失败（%v）", issuedDev.DeviceID, cerr, perr)
+					} else {
+						a.logger.Logf("警告：回滚未提交设备凭据（%s）失败（%v），已写入防恢复阻断标记", issuedDev.DeviceID, cerr)
+					}
+				}
+			} else if credential.IsWriteUncertain(persistErr) || (lerr != nil && !errors.Is(lerr, credential.ErrNotFound)) {
+				// Store outcome is uncertain: isolate ONLY issuedDev.DeviceID in
+				// cred-state.json without deleting any unrelated prior valid credential.
+				// If reading existing cred-state.json fails or belonged to another
+				// portal, mergeCredBlockState keeps global scope & fail-closed PendingClear.
+				if perr := mergeCredBlockState(a.credStatePath, a.portal, issuedDev.DeviceID, false); perr != nil {
+					a.logger.Logf("错误：写入未确认设备凭据（%s）阻断标记失败：%v", issuedDev.DeviceID, perr)
+				}
+			}
+		}
+		if persistErr != nil {
+			a.credMu.Unlock()
 			// Do NOT commit the device-bound interactive session or mutate any
 			// existing session yet: revoking issuedDev also invalidates candidate
 			// on the server. First obtain a fresh, unbound interactive session
 			// outside a.mu (without reusing any consumed one-time invite code).
-			saveErr = err
+			saveErr = persistErr
 			boundCandidate := candidate
-			a.mu.Unlock()
 
 			fallbackClient := newTrackingHTTPClient(nil)
 			fbData, fbCode := a.postWithClient(ctx, fallbackClient, "login", contract.Input{
@@ -367,13 +750,6 @@ func (a *App) handleLogin(ctx context.Context, in contract.Input) ([]byte, int) 
 			}
 			_ = json.Unmarshal(fbData, &fbResp)
 
-			a.mu.Lock()
-			if a.shuttingDown || mySeq <= a.committedLoginSeq {
-				a.mu.Unlock()
-				a.discardOrphanLogin(true, issuedDev.DeviceID, devClient, boundCandidate)
-				a.discardOrphanLogin(false, "", nil, fallbackClient)
-				return rejectedCode(409, contract.CodeTxConflict, "登录状态已变更，请重试")
-			}
 			failedBoundDevID = issuedDev.DeviceID
 			failedBoundDevClient = devClient
 			failedBoundIntClient = boundCandidate
@@ -385,7 +761,32 @@ func (a *App) handleLogin(ctx context.Context, in contract.Input) ([]byte, int) 
 			issuedDev = credential.ProtectedDevice{}
 			devClient = nil
 			devExpires = 0
+		} else {
+			holdingCredMu = true
 		}
+	}
+
+	a.mu.Lock()
+	if a.shuttingDown || mySeq <= a.committedLoginSeq {
+		a.mu.Unlock()
+		if holdingCredMu {
+			// Still holding a.credMu so no newer login has written to credStore yet;
+			// clear the orphaned credential we just wrote and record a targeted
+			// block marker if Clear() fails so it can never auto-load on restart.
+			if cerr := a.credStore.Clear(); cerr != nil {
+				if perr := mergeCredBlockState(a.credStatePath, a.portal, issuedDev.DeviceID, true); perr != nil {
+					a.logger.Logf("错误：并发登录被取代后清理孤儿设备凭据（%s）失败（%v），且写入阻断标记失败（%v）", issuedDev.DeviceID, cerr, perr)
+				} else {
+					a.logger.Logf("警告：并发登录被取代后清理孤儿设备凭据（%s）失败（%v），已写入阻断标记", issuedDev.DeviceID, cerr)
+				}
+			}
+			a.credMu.Unlock()
+		}
+		if failedBoundDevID != "" {
+			a.discardOrphanLogin(true, failedBoundDevID, failedBoundDevClient, failedBoundIntClient)
+		}
+		a.discardOrphanLogin(devBound, issuedDev.DeviceID, devClient, candidate)
+		return rejectedCode(409, contract.CodeTxConflict, "登录状态已变更，请重试")
 	}
 	a.committedLoginSeq = mySeq
 
@@ -410,6 +811,12 @@ func (a *App) handleLogin(ctx context.Context, in contract.Input) ([]byte, int) 
 	clear(a.suppressedPub)
 	clear(a.suppressedVis)
 	a.authGen++
+	a.credGen++
+	myCredGen := a.credGen
+	a.credLoadPending = false
+	a.credLoadStatus = ""
+	a.credClearPending = false
+	a.credClearStatus = ""
 	a.user = accountName
 	a.instanceID = loginResp.InstanceID
 	a.allowLegacyInstance = loginResp.AllowLegacyInstance
@@ -437,11 +844,11 @@ func (a *App) handleLogin(ctx context.Context, in contract.Input) ([]byte, int) 
 		a.deviceClient = newTrackingHTTPClient(&a.devCookieGen)
 		a.hasDeviceSess = false
 		a.deviceSessExpires = 0
-		if cerr := a.credStore.Clear(); cerr != nil {
-			a.logger.Logf("警告：清除旧设备凭据失败：%v", cerr)
-		}
 	}
 	a.mu.Unlock()
+	if holdingCredMu {
+		a.credMu.Unlock()
+	}
 
 	if saveErr != nil {
 		a.logger.Logf("警告：保存本机设备凭据失败（%v），已切换为独立临时登录并撤销未保存的设备", saveErr)
@@ -464,6 +871,11 @@ func (a *App) handleLogin(ctx context.Context, in contract.Input) ([]byte, int) 
 				defer cancel()
 				a.postWithClient(rctx, oldInt, "logout", contract.Input{})
 			})
+		}
+	}
+	if !devBound {
+		if cerr := a.clearCredStoreForGen(myCredGen, oldDevID); cerr != nil {
+			a.logger.Logf("警告：清除旧设备凭据失败：%v", cerr)
 		}
 	}
 

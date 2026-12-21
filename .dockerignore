@@ -13,3 +13,6 @@
 !cmd/desk/**
 !README.md
 !Dockerfile
+!assets/
+assets/**
+!assets/banner.svg

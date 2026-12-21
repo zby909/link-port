@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"linkport/internal/contract"
-	"linkport/internal/credential"
 )
 
 const maxDeskSessions = 32
@@ -154,10 +153,6 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			changed := false
 			if in.LaunchOnStartup != nil && a.autostart != nil && a.autostart.Supported() && cfg.LaunchOnStartup != *in.LaunchOnStartup {
 				cfg.LaunchOnStartup = *in.LaunchOnStartup
-				changed = true
-			}
-			if in.StartMinimized != nil && cfg.StartMinimized != *in.StartMinimized {
-				cfg.StartMinimized = *in.StartMinimized
 				changed = true
 			}
 			return changed, nil
@@ -630,48 +625,13 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if targetID == "" {
 					targetID = strings.TrimSpace(in.ID)
 				}
-				var stalePubs []*pubJob
-				var staleVis []*visJob
-				var updateCancel func()
-				var abortedPending *PendingUpdate
-				selfRevoked := false
-				a.mu.Lock()
-				if a.authGen == preAuthGen && a.hasDevice && targetID != "" && targetID == a.device.DeviceID {
-					selfRevoked = true
-					a.authGen++
-					a.nextLoginSeq++
-					a.committedLoginSeq = a.nextLoginSeq
-					a.hasDevice = false
-					a.hasDeviceSess = false
-					a.hasInteractive = false
-					a.device = credential.ProtectedDevice{}
-					a.deviceSessExpires = 0
-					a.deviceClient = newTrackingHTTPClient(&a.devCookieGen)
-					a.interactiveClient = newTrackingHTTPClient(&a.intCookieGen)
-					a.needsLogin = true
-					if code == 500 && ae.Error != "" {
-						a.lastError = ae.Error
-					}
-					clear(a.suppressedPub)
-					clear(a.suppressedVis)
-					stalePubs, staleVis = a.detachAllJobsLocked()
-					updateCancel, abortedPending = a.cancelPendingUpdateLocked()
-					if cerr := a.credStore.Clear(); cerr != nil {
-						a.logger.Logf("警告：清除已撤销设备的本地凭据失败：%v", cerr)
-					}
+				persistErr := ""
+				if code == 500 {
+					persistErr = ae.Error
 				}
-				a.mu.Unlock()
-				if selfRevoked {
-					if updateCancel != nil {
-						updateCancel()
-					}
-					cleanupAbortedPendingUpdate(abortedPending)
-					a.stopDetachedJobs(stalePubs, staleVis, nil, false)
-					if code == 500 {
-						a.logger.Logf("警告：当前设备已在服务端内存切断并清除本机凭据，但服务端持久化失败（%s）", ae.Error)
-					}
+				if !a.revokeSelfDevice(preAuthGen, targetID, persistErr) {
+					a.notifySummary()
 				}
-				a.notifySummary()
 			}
 		}
 

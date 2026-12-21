@@ -37,7 +37,7 @@ let status = null,
 const dialog = $("dialog");
 
 if (desktop) {
-  document.querySelector(".mode").textContent = "桌面端 · 后台托盘客户端";
+  document.querySelector(".mode").textContent = "桌面端 · 本机后台客户端";
   $("exit").hidden = false;
   $("buildVersion").textContent = "LinkPort " + APP_VERSION + " 桌面端";
   $("authenticate").textContent = "登录桌面端 ↗";
@@ -107,7 +107,7 @@ async function rawFetch(path, body = {}, extraHeaders = {}) {
   });
   const data = await response
     .json()
-    .catch(() => ({ error: desktop ? "本地服务未响应，请点击任务栏托盘重新打开" : "请求失败" }));
+    .catch(() => ({ error: desktop ? "本地服务未响应，请重新打开 LinkPort 桌面端" : "请求失败" }));
   return { response, data };
 }
 
@@ -160,6 +160,85 @@ async function withReauth(fn) {
   }
 }
 
+function updateDesktopModeLabel() {
+  if (!desktop) return;
+  const modeEl = document.querySelector(".mode");
+  if (!modeEl) return;
+  if (localState.trayMode) modeEl.textContent = "桌面端 · 后台托盘客户端";
+  else if (localState.platform === "darwin") modeEl.textContent = "桌面端 · macOS 后台客户端";
+  else if (localState.platform) modeEl.textContent = "桌面端 · " + localState.platform + " 客户端";
+}
+
+function credClearWarningText() {
+  if (!localState.credClearPending) return "";
+  if (localState.credClearStatus === "failed") {
+    return "警告：本机加密设备凭据自动清除重试已失败，请解锁系统钥匙串后再次退出登录，或在控制台确认设备已解绑。";
+  }
+  return "注意：上次退出或解绑时本机加密设备凭据清除尚未确认，后台正在重试；如系统钥匙串已锁定，请解锁后稍候或再次退出登录。";
+}
+
+function credLoadNoticeText() {
+  if (localState.credLoadPending) {
+    return "正在等待本机加密凭据解锁并自动恢复设备登录...";
+  }
+  if (localState.credLoadStatus === "failed") {
+    return "未能自动解锁本机加密凭据，请手动重新登录。";
+  }
+  return "";
+}
+
+function renderDesktopLoginBanners(resetRememberCheckbox = false) {
+  if (!desktop) return;
+  updateDesktopModeLabel();
+  const portalParts = [];
+  if (localState.portal) {
+    portalParts.push(
+      "目标控制台：" +
+        localState.portal +
+        "（输入账号密码前请确认该地址属于你的 LinkPort 服务端）",
+    );
+  }
+  const clearWarn = credClearWarningText();
+  const loadNote = credLoadNoticeText();
+  if (clearWarn) portalParts.push(clearWarn);
+  else if (loadNote) portalParts.push(loadNote);
+  $("portalBanner").hidden = portalParts.length === 0;
+  if (portalParts.length > 0) {
+    $("portalBanner").textContent = portalParts.join(" · ");
+  }
+  const credSupported = Boolean(
+    localState.persistentCredentialSupported ?? localState.dpapiSupported,
+  );
+  $("rememberWrap").hidden = !credSupported;
+  if (resetRememberCheckbox) {
+    $("rememberDevice").checked = credSupported;
+  }
+}
+
+function resetPasswordToggles(root = document) {
+  for (const btn of root.querySelectorAll(".pwd-toggle")) {
+    const id = btn.getAttribute("data-pwd-target");
+    const input = id ? $(id) : null;
+    if (input) input.type = "password";
+    btn.textContent = "显示";
+    btn.setAttribute("aria-pressed", "false");
+    btn.setAttribute("aria-label", "显示密码");
+  }
+}
+
+for (const btn of document.querySelectorAll(".pwd-toggle")) {
+  btn.onclick = () => {
+    const id = btn.getAttribute("data-pwd-target");
+    const input = id ? $(id) : null;
+    if (!input) return;
+    const show = input.type === "password";
+    input.type = show ? "text" : "password";
+    btn.textContent = show ? "隐藏" : "显示";
+    btn.setAttribute("aria-pressed", show ? "true" : "false");
+    btn.setAttribute("aria-label", show ? "隐藏密码" : "显示密码");
+  };
+}
+
 function signedOut() {
   if (disposed) return;
   authEpoch++;
@@ -177,13 +256,9 @@ function signedOut() {
   $("welcome").hidden = false;
   $("list").replaceChildren();
   $("auth").reset();
+  resetPasswordToggles();
   if (desktop) {
-    if (localState.portal) {
-      $("portalBanner").hidden = false;
-      $("portalBanner").textContent = "目标控制台：" + localState.portal;
-    }
-    $("rememberWrap").hidden = !localState.dpapiSupported;
-    $("rememberDevice").checked = Boolean(localState.dpapiSupported);
+    renderDesktopLoginBanners(true);
   }
 }
 
@@ -195,6 +270,7 @@ function tabAuth(isNew) {
   $("code").required = activate;
   $("passlabel").textContent = activate ? "设置新密码" : "密码";
   $("password").autocomplete = activate ? "new-password" : "current-password";
+  resetPasswordToggles($("auth"));
   $("authenticate").textContent = activate
     ? "设置密码并登录 ↗"
     : desktop
@@ -209,12 +285,15 @@ function form(id, submit) {
     e.preventDefault();
     const button = $(id).querySelector("button[type=submit], button.primary");
     if (button) button.disabled = true;
+    const payload = Object.fromEntries(new FormData($(id)));
+    resetPasswordToggles($(id));
     try {
-      await submit(Object.fromEntries(new FormData($(id))));
+      await submit(payload);
       $(id).reset();
     } catch (err) {
       message(err.message);
     } finally {
+      resetPasswordToggles($(id));
       if (button) button.disabled = false;
     }
   };
@@ -297,6 +376,13 @@ $("logout").onclick = async () => {
       deskSecret = res.token;
       sessionStorage.setItem("lp_desk", deskSecret);
     }
+    if (desktop) {
+      try {
+        localState = await api("local");
+      } catch {
+        // ignore
+      }
+    }
     signedOut();
     tabAuth(false);
     if (res && res.warning) message(res.warning);
@@ -307,7 +393,12 @@ $("logout").onclick = async () => {
 
 $("exit").onclick = async () => {
   try {
-    if (!confirm("彻底退出 LinkPort 后台程序？所有正在运行的隧道都会停止。\n（如果只是想隐藏到任务栏托盘后台挂机，直接关闭浏览器标签页即可。）")) {
+    const bgHint = localState.trayMode
+      ? "（如果只是想隐藏到任务栏托盘后台挂机，直接关闭浏览器标签页即可。）"
+      : localState.platform === "darwin"
+        ? "（如果只是想让程序继续在 macOS 后台运行，直接关闭浏览器标签页即可。）"
+        : "（如果只是想关闭当前管理页，直接关闭浏览器标签页即可。）";
+    if (!confirm("彻底退出 LinkPort 后台程序？所有正在运行的隧道都会停止。\n" + bgHint)) {
       return;
     }
     await api("exit");
@@ -346,7 +437,11 @@ $("launchOnStartup").onchange = async () => {
   const checked = $("launchOnStartup").checked;
   try {
     localState = await api("prefs", { launchOnStartup: checked });
-    message(checked ? "已开启 Windows 开机自动启动（静默进托盘）" : "已关闭开机自动启动");
+    const autoOnMsg =
+      localState.platform === "darwin"
+        ? "已开启 macOS 登录自动启动（LaunchAgent 静默后台运行）"
+        : "已开启 Windows 开机自动启动（静默进托盘）";
+    message(checked ? autoOnMsg : "已关闭开机自动启动");
   } catch (e) {
     $("launchOnStartup").checked = !checked;
     message(e.message);
@@ -619,7 +714,23 @@ function renderDeskBar() {
     $("buildVersion").textContent = "LinkPort " + localState.version + " 桌面端";
   }
   const infoParts = [];
-  if (localState.trayMode) infoParts.push("任务栏托盘常驻中（关掉此网页不会中断隧道）");
+  if (localState.trayMode) {
+    infoParts.push("任务栏托盘常驻中（关掉此网页不会中断隧道）");
+  } else if (localState.platform === "darwin") {
+    infoParts.push("macOS 后台运行中（关掉此网页不会中断隧道，再次运行程序可重开控制台）");
+  }
+  if (localState.credLoadPending) {
+    infoParts.push("等待本机加密凭据解锁...");
+  } else if (localState.credLoadStatus === "failed") {
+    infoParts.push("本机加密凭据解锁失败，请重新登录");
+  }
+  if (localState.credClearPending) {
+    infoParts.push(
+      localState.credClearStatus === "failed"
+        ? "警告：旧设备凭据清除重试已失败，请解锁钥匙串后重试"
+        : "警告：旧设备凭据清除尚未确认（后台重试中）",
+    );
+  }
   if (localState.deviceBound) infoParts.push("已绑定本机设备（支持断网/重启自动恢复）");
   if (s.headline) infoParts.push(s.headline);
   if (u.available && u.latestVersion) infoParts.push("发现新版本 " + u.latestVersion);
@@ -715,10 +826,13 @@ function show(data, local) {
   $("welcome").hidden = true;
   $("panel").hidden = false;
   $("add").hidden = false;
+  updateDesktopModeLabel();
   $("kicker").textContent = admin
     ? "ADMINISTRATION"
     : desktop
-      ? "DESKTOP · FRP TRAY"
+      ? localState.trayMode
+        ? "DESKTOP · FRP TRAY"
+        : "DESKTOP · FRP CLIENT"
       : "WORKSPACE";
   $("live").textContent = desktop
     ? data.sessionKind === "device"
@@ -732,15 +846,30 @@ function show(data, local) {
     : `用户名标识 @${data.me.handle || "-"} · 仅转发本机 127.0.0.1 端口（1–65535）`;
   $("add").textContent = admin ? "＋ 邀请成员" : "＋ 添加服务";
   $("downloads").hidden = desktop;
+  if (!desktop && $("downloadPortalHint")) {
+    $("downloadPortalHint").textContent =
+      "自托管启动提示：首次运行通用客户端请携带 -portal " +
+      location.origin +
+      "（执行一次后会自动保存目标控制台地址，后续直接启动即可）。";
+  }
   $("advice").textContent = admin
     ? "邀请有效期 24 小时。管理员强制下线后，桌面端不会自动重连该服务；撤销成员或设备会立即切断活跃 WebSocket/SSE 与 TCP 连接。"
     : desktop
-      ? "提示：关闭本网页不会关闭隧道，LinkPort 会持续在任务栏托盘安静挂机；下次双击程序或点击右下角托盘图标即可重新打开本页。"
-      : "在公司电脑运行 LinkPort 桌面端启动 Web / TCP 隧道（支持任务栏托盘常驻、自动重连与一键更新）。Web 独立域名可直接在手机浏览器打开（强制统一账号登录）。";
+      ? localState.trayMode
+        ? "提示：关闭本网页不会关闭隧道，LinkPort 会持续在任务栏托盘安静挂机；下次双击程序或点击右下角托盘图标即可重新打开本页。"
+        : localState.platform === "darwin"
+          ? "提示：关闭本网页不会中断隧道，LinkPort 会在 macOS 后台持续运行；再次运行程序即可重新打开本页。"
+          : "提示：保持 LinkPort 进程运行即可维持隧道在线；网络波动后会自动重连。"
+      : "在提供服务的电脑运行 LinkPort 桌面端启动 Web / TCP 隧道（Windows 支持托盘常驻，macOS 支持 Keychain 凭据与后台自启）。Web 独立域名可直接在手机浏览器打开（强制统一账号登录）。";
 
-  $("persistBanner").hidden = !data.persistWarning;
-  if (data.persistWarning) {
-    $("persistBanner").textContent = data.persistWarning;
+  const warnParts = [];
+  if (data.persistWarning) warnParts.push(data.persistWarning);
+  if (desktop && localState.credClearPending) {
+    warnParts.push(credClearWarningText());
+  }
+  $("persistBanner").hidden = warnParts.length === 0;
+  if (warnParts.length > 0) {
+    $("persistBanner").textContent = warnParts.join(" ｜ ");
   }
   renderDeskBar();
 
@@ -830,7 +959,13 @@ function show(data, local) {
       );
     }
     if (!devices.length)
-      list.append(element("p", "暂无已绑定的后台挂机设备。在 Windows 桌面端登录时勾选「记住本机设备」即可绑定。", "empty"));
+      list.append(
+        element(
+          "p",
+          "暂无已绑定的后台挂机设备。在 Windows / macOS 桌面端登录时勾选「记住本机设备」即可绑定。",
+          "empty",
+        ),
+      );
     return;
   }
 
@@ -1072,6 +1207,7 @@ function modal(id, title) {
   dialogEpoch++;
   if (toastIsSecret) clearToast();
   else $("toast").hidden = true;
+  resetPasswordToggles(dialog);
   for (const n of ["issued", "invite", "service", "editService", "connectTcp", "reauthForm", "passwordForm"])
     $(n).hidden = n !== id;
   $("caption").textContent = title;
@@ -1110,6 +1246,7 @@ dialog.onclose = () => {
   if (toastIsSecret) clearToast();
   $("issuedCode").textContent = "";
   $("issuedMeta").textContent = "";
+  resetPasswordToggles(dialog);
   $("invite").reset();
   $("service").reset();
   $("editService").reset();
@@ -1211,24 +1348,49 @@ async function bootstrap() {
       const { response, data } = await rawFetch("exchange", { ticket: initialTicket });
       if (!response.ok || !data.token) {
         disposeUI(
-          (data.error || "本机控制台票据无效或已过期") + "。请点击任务栏右下角 LinkPort 托盘图标重新打开控制台。",
+          (data.error || "本机控制台票据无效或已过期") +
+            "。请重新打开 LinkPort 桌面端（Windows 点击右下角托盘图标，macOS 再次运行程序，Linux 查看终端启动链接）。",
         );
         return;
       }
       deskSecret = data.token;
       sessionStorage.setItem("lp_desk", deskSecret);
     } catch {
-      disposeUI("无法连接本机桌面端服务，请重新从任务栏托盘打开控制台。");
+      disposeUI(
+        "无法连接本机桌面端服务，请重新启动或唤醒 LinkPort 桌面端后再试。",
+      );
       return;
     }
   }
   await reload();
 }
 
+async function pollDesktopSignedOutState() {
+  if (disposed || !desktop || status || refreshing || dialog.open) return;
+  if (!localState.credLoadPending && !localState.credClearPending) return;
+  const epoch = authEpoch;
+  try {
+    const snap = await api("local");
+    if (disposed || epoch !== authEpoch || status) return;
+    localState = snap;
+    renderDesktopLoginBanners(false);
+    if (localState.authenticated || localState.deviceBound) {
+      await reload();
+    }
+  } catch {
+    // ignore transient local polling errors
+  }
+}
+
 const timer = setInterval(
   () => {
-    if (!disposed && (status || (desktop && localState.deviceBound)) && !dialog.open) reload();
+    if (disposed || dialog.open) return;
+    if (status || (desktop && localState.deviceBound)) {
+      void reload();
+    } else if (desktop && (localState.credLoadPending || localState.credClearPending)) {
+      void pollDesktopSignedOutState();
+    }
   },
-  desktop ? 4000 : 10000,
+  desktop ? 3000 : 10000,
 );
 void bootstrap();

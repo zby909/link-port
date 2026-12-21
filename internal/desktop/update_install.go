@@ -52,7 +52,8 @@ const (
 )
 
 var (
-	updateTxIDPattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
+	updateTxIDPattern     = regexp.MustCompile(`^[0-9a-f]{16}$`)
+	backupFileBasePattern = regexp.MustCompile(`^\.linkport-tx-([0-9a-f]{16})-backup(?:\.exe)?$`)
 
 	errOwnedPathInvalid = errors.New("更新文件路径校验失败")
 	errUpdateLockBusy   = errors.New("更新锁已被占用")
@@ -61,6 +62,7 @@ var (
 	writeUpdateReceiptHook      func(path string, r updateReceipt) error
 	afterBackupBeforeRenameHook func()
 	afterSwapBeforeVerifyHook   func()
+	beforeRollbackMoveHook      func()
 )
 
 // updateReceipt is persisted atomically next to the target executable (scoped
@@ -537,8 +539,17 @@ func verifyTargetIdentityLocked(normTarget string, expectedInfo os.FileInfo, ver
 }
 
 func renameNoReplaceWithRetry(src, dst string) error {
+	return renameNoReplaceChecked(src, dst, nil)
+}
+
+func renameNoReplaceChecked(src, dst string, check func() error) error {
 	var lastErr error
 	for i := 0; i < 5; i++ {
+		if check != nil {
+			if cerr := check(); cerr != nil {
+				return cerr
+			}
+		}
 		err := renameNoReplace(src, dst)
 		if err == nil {
 			return nil
@@ -574,7 +585,25 @@ func renameReplacingWithCheck(src, dst string, check func() error) error {
 	return lastErr
 }
 
-func copyFileAtomic(src string, expectedInfo os.FileInfo, dst string, mode os.FileMode) (os.FileInfo, error) {
+func checkUpdateInstallDirPermissions(normTarget string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	dir := filepath.Dir(normTarget)
+	info, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("无法检查目标程序所在目录权限：%w", err)
+	}
+	if !info.IsDir() {
+		return errors.New("目标程序父路径不是目录")
+	}
+	if info.Mode().Perm()&0002 != 0 {
+		return errors.New("目标程序位于全局可写目录（如 /tmp），为防止本地竞态篡改已拒绝自动更新；请移至用户私有目录后重试")
+	}
+	return nil
+}
+
+func copyFileAtomic(src string, expectedInfo os.FileInfo, expectedSHA string, expectedSize int64, dst string, mode os.FileMode) (os.FileInfo, error) {
 	in, err := os.Open(src)
 	if err != nil {
 		return nil, err
@@ -594,9 +623,15 @@ func copyFileAtomic(src string, expectedInfo os.FileInfo, dst string, mode os.Fi
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
 	}
-	if _, err := io.Copy(tmp, in); err != nil {
+	h := sha256.New()
+	copied, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(in, maxUpdateBinBytes+1))
+	if err != nil {
 		cleanup()
 		return nil, err
+	}
+	if copied != expectedSize || subtle.ConstantTimeCompare([]byte(hex.EncodeToString(h.Sum(nil))), []byte(expectedSHA)) != 1 {
+		cleanup()
+		return nil, errors.New("备份过程中原程序内容发生变化，已中止备份")
 	}
 	if runtime.GOOS != "windows" {
 		if err := tmp.Chmod(mode); err != nil {
@@ -617,7 +652,8 @@ func copyFileAtomic(src string, expectedInfo os.FileInfo, dst string, mode os.Fi
 		_ = os.Remove(tmpPath)
 		return nil, err
 	}
-	if err := os.Rename(tmpPath, dst); err != nil {
+	// Use atomic no-replace promotion so a concurrent file created at dst is never overwritten.
+	if err := renameNoReplace(tmpPath, dst); err != nil {
 		_ = os.Remove(tmpPath)
 		return nil, err
 	}
@@ -723,6 +759,16 @@ func cleanupCommittedReceiptLocked(normTarget, rPath string, cur updateReceipt) 
 		toDelete = append(toDelete, pendingDelete{path: c.path, kind: c.kind, info: pinnedInfo})
 	}
 
+	// Before removing any backup file, confirm the installed target still exists
+	// and matches the committed binary digest (when present in the receipt) so we
+	// never discard the last valid backup if the target vanished or was corrupted.
+	if isLowerHex64(cur.BinarySHA256) && cur.BinarySize > 0 {
+		if _, verr := verifyRegularFileHash(normTarget, nil, cur.BinarySHA256, cur.BinarySize); verr != nil {
+			log.Printf("警告：清理已提交更新的备份前校验目标程序失败（%v），已保留备份文件", verr)
+			return false, true
+		}
+	}
+
 	// Ensure the "committed" receipt rename is durably synced BEFORE removing backups
 	// (handles the case where parent renamed committed then failed syncDirPath).
 	if err := syncDirPath(filepath.Dir(rPath)); err != nil {
@@ -795,6 +841,264 @@ func tryRecoverAppliedReceiptLocked(normTarget, rPath string, rec updateReceipt,
 	return true
 }
 
+// tryRecoverSwappingReceiptLocked recovers an orphaned "swapping" transaction
+// after a process crash or power loss ONCE the non-inherited runner lock proves
+// the original updater process is no longer running.
+// Caller MUST hold updateLockPath and MUST NOT hold updateRunnerLockPath.
+func tryRecoverSwappingReceiptLocked(normTarget, rPath string, rec updateReceipt, verifySelfExe bool) (recovered bool, committed bool, err error) {
+	if rec.Stage != receiptStageSwapping || validateReceiptForStage(rec, normTarget) != nil {
+		return false, false, errors.New("无效的 swapping 更新回执")
+	}
+	rl, rerr := tryAcquireUpdateLock(updateRunnerLockPath(normTarget))
+	if rerr != nil {
+		return false, false, fmt.Errorf("另一个 LinkPort 更新进程正在执行（事务 %s，阶段 swapping），请稍后重试", rec.TxID)
+	}
+	defer rl.Close()
+
+	removeVerifiedOwned := func(candidate, kind, wantSHA string, wantSize int64) error {
+		if candidate == "" {
+			return nil
+		}
+		if _, serr := os.Lstat(candidate); errors.Is(serr, os.ErrNotExist) {
+			return nil
+		} else if serr != nil {
+			return serr
+		}
+		if err := validateOwnedRegularFile(normTarget, rec.TxID, candidate, kind); err != nil {
+			return err
+		}
+		pinnedInfo, err := verifyRegularFileHash(candidate, nil, wantSHA, wantSize)
+		if err != nil {
+			return err
+		}
+		return removeOwnedFileIfSame(normTarget, rec.TxID, candidate, kind, pinnedInfo)
+	}
+
+	_, targetStatErr := os.Lstat(normTarget)
+	switch {
+	case errors.Is(targetStatErr, os.ErrNotExist):
+		// Target was moved to backup right before a crash (e.g. Windows mid-swap).
+		// Restore only from a strictly verified tx-owned backup, re-checking the
+		// backup identity and digest on every retry attempt and verifying the
+		// restored target immediately after rename.
+		if err := validateOwnedRegularFile(normTarget, rec.TxID, rec.Backup, "backup"); err != nil {
+			return false, false, fmt.Errorf("检测到中断的 swapping 事务 %s 且目标程序缺失，但备份文件非法（%v）；已保留现场，请人工核对回执 %s", rec.TxID, err, rPath)
+		}
+		backupInfo, err := verifyRegularFileHash(rec.Backup, nil, rec.BackupSHA256, rec.BackupSize)
+		if err != nil {
+			return false, false, fmt.Errorf("检测到中断的 swapping 事务 %s 且目标程序缺失，但备份校验失败（%v）；已保留现场，请人工核对回执 %s", rec.TxID, err, rPath)
+		}
+		checkBackup := func() error {
+			_, verr := verifyRegularFileHash(rec.Backup, backupInfo, rec.BackupSHA256, rec.BackupSize)
+			return verr
+		}
+		if err := renameNoReplaceChecked(rec.Backup, normTarget, checkBackup); err != nil {
+			return false, false, fmt.Errorf("检测到中断的 swapping 事务 %s，自动恢复原程序备份失败：%w", rec.TxID, err)
+		}
+		if _, err := verifyRegularFileHash(normTarget, backupInfo, rec.BackupSHA256, rec.BackupSize); err != nil {
+			return false, false, fmt.Errorf("从中断的 swapping 事务恢复原程序后完整性校验失败：%w", err)
+		}
+		if err := syncDirPath(filepath.Dir(normTarget)); err != nil {
+			return false, false, fmt.Errorf("已从中断的 swapping 事务恢复原程序，但同步目录失败：%w", err)
+		}
+		if err := removeVerifiedOwned(rec.Staged, "staged", rec.BinarySHA256, rec.BinarySize); err != nil {
+			return false, false, fmt.Errorf("已恢复原程序，但残留暂存文件校验异常（%v），请人工确认回执 %s", err, rPath)
+		}
+		if err := os.Remove(rPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, false, err
+		}
+		_ = syncDirPath(filepath.Dir(rPath))
+		log.Printf("检测到中断的 swapping 事务 %s（目标程序缺失），已自动从校验通过的备份恢复原程序", rec.TxID)
+		return true, false, nil
+
+	case targetStatErr != nil:
+		return false, false, fmt.Errorf("无法检查中断的 swapping 事务目标程序：%w", targetStatErr)
+
+	default:
+		// Case 1: Target still matches the original backup digest -> swap never happened.
+		// Pre-validate ALL existing candidate files and pin their identities BEFORE
+		// deleting anything so partial anomalies never cause premature backup deletion.
+		if _, err := verifyRegularFileHash(normTarget, nil, rec.BackupSHA256, rec.BackupSize); err == nil {
+			type pendingDel struct {
+				path string
+				kind string
+				info os.FileInfo
+			}
+			candidates := []struct {
+				path string
+				kind string
+				sha  string
+				size int64
+			}{
+				{rec.Backup, "backup", rec.BackupSHA256, rec.BackupSize},
+				{rec.Staged, "staged", rec.BinarySHA256, rec.BinarySize},
+			}
+			var toDelete []pendingDel
+			for _, c := range candidates {
+				if c.path == "" {
+					continue
+				}
+				if _, serr := os.Lstat(c.path); errors.Is(serr, os.ErrNotExist) {
+					continue
+				} else if serr != nil {
+					return false, false, fmt.Errorf("无法检查残留 %s 文件（%v），已保留现场，请人工确认回执 %s", c.kind, serr, rPath)
+				}
+				if err := validateOwnedRegularFile(normTarget, rec.TxID, c.path, c.kind); err != nil {
+					return false, false, fmt.Errorf("残留 %s 路径异常（%v），已保留现场，请人工确认回执 %s", c.kind, err, rPath)
+				}
+				pinnedInfo, err := verifyRegularFileHash(c.path, nil, c.sha, c.size)
+				if err != nil {
+					return false, false, fmt.Errorf("残留 %s 文件校验异常（%v），已保留现场，请人工确认回执 %s", c.kind, err, rPath)
+				}
+				toDelete = append(toDelete, pendingDel{path: c.path, kind: c.kind, info: pinnedInfo})
+			}
+			for _, item := range toDelete {
+				if err := removeOwnedFileIfSame(normTarget, rec.TxID, item.path, item.kind, item.info); err != nil {
+					return false, false, fmt.Errorf("清理残留 %s 文件失败（%v），已保留回执 %s", item.kind, err, rPath)
+				}
+			}
+			if err := os.Remove(rPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return false, false, err
+			}
+			_ = syncDirPath(filepath.Dir(rPath))
+			log.Printf("检测到未完成替换的 swapping 事务 %s（原程序完好），已自动清理残留事务", rec.TxID)
+			return true, false, nil
+		}
+
+		// Case 2: Target already matches the new binary digest -> swap completed right
+		// before persisting "applied". Commit only if version and target file match
+		// (plus kernel /proc/self/exe verification on Linux).
+		if _, err := verifyRegularFileHash(normTarget, nil, rec.BinarySHA256, rec.BinarySize); err == nil {
+			if rec.Version == contract.Version {
+				if _, idErr := verifyTargetIdentityLocked(normTarget, nil, verifySelfExe); idErr == nil {
+					rec.Stage = receiptStageCommitted
+					if perr := persistUpdateReceipt(rPath, rec); perr != nil {
+						return false, false, fmt.Errorf("检测到已完成替换的 swapping 事务 %s，但补交回执失败：%w", rec.TxID, perr)
+					}
+					log.Printf("检测到中断前已完成替换的 swapping 事务 %s，目标文件摘要与当前版本（%s）一致，已自动补交", rec.TxID, contract.Version)
+					return true, true, nil
+				}
+			}
+			return false, false, fmt.Errorf("检测到中断的 swapping 事务 %s：磁盘上已是新版程序，但尚未完成新版启动确认；请重启一次新版程序或核对回执 %s（备份：%s）", rec.TxID, rPath, rec.Backup)
+		}
+
+		// Case 3: Target matches neither original backup nor staged binary -> preserve everything.
+		return false, false, fmt.Errorf("检测到中断的 swapping 事务 %s，但目标程序摘要与新旧版本均不匹配；为防止覆盖未知文件已保留现场，请人工核对回执 %s 与备份 %s", rec.TxID, rPath, rec.Backup)
+	}
+}
+
+// RecoverInterruptedSwapFromBackup provides a real user-launchable recovery
+// entry when a mid-swap crash or power loss (most notably on Windows) leaves
+// the original target executable missing while its verified backup binary
+// (.linkport-tx-<txID>-backup[.exe]) remains in the same directory.
+// Launching that backup binary directly verifies the receipt, runner lock, and
+// backup digest, atomically copies the backup back to rec.Target using
+// no-replace semantics, cleans verified staged/receipt files, and returns
+// rec.Target so main() can immediately re-launch the restored executable.
+func RecoverInterruptedSwapFromBackup(exePath string) (string, error) {
+	if exePath == "" {
+		return "", nil
+	}
+	normSelf := normalizeTargetPath(exePath)
+	if normSelf == "" {
+		return "", nil
+	}
+	m := backupFileBasePattern.FindStringSubmatch(filepath.Base(normSelf))
+	if m == nil {
+		return "", nil
+	}
+	txID := m[1]
+	if err := checkUpdateInstallDirPermissions(normSelf); err != nil {
+		return "", err
+	}
+	dir := filepath.Dir(normSelf)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, ".linkport-update-") || !strings.HasSuffix(name, ".receipt.json") {
+			continue
+		}
+		rPath := filepath.Join(dir, name)
+		rec, rerr := readUpdateReceipt(rPath)
+		if rerr != nil || rec.TxID != txID || rec.Stage != receiptStageSwapping {
+			continue
+		}
+		normTarget := normalizeTargetPath(rec.Target)
+		if normTarget == "" || !sameTargetPath(filepath.Dir(normTarget), dir) || !sameTargetPath(updateReceiptPath(normTarget), rPath) {
+			continue
+		}
+		if validateReceiptForStage(rec, normTarget) != nil || !sameTargetPath(rec.Backup, normSelf) {
+			continue
+		}
+
+		lock, lerr := acquireUpdateLock(updateLockPath(normTarget))
+		if lerr != nil {
+			return "", fmt.Errorf("恢复中断的更新事务失败（无法获取目标锁）：%w", lerr)
+		}
+		restored, recErr := func() (string, error) {
+			defer lock.Close()
+			cur, cerr := readUpdateReceipt(rPath)
+			if cerr != nil || cur.TxID != txID || cur.Stage != receiptStageSwapping || validateReceiptForStage(cur, normTarget) != nil || !sameTargetPath(cur.Backup, normSelf) {
+				return "", errors.New("更新事务回执状态已变更，已取消自动恢复")
+			}
+			rl, rlockErr := tryAcquireUpdateLock(updateRunnerLockPath(normTarget))
+			if rlockErr != nil {
+				return "", errors.New("另一个 LinkPort 更新进程仍在运行，请稍后重试")
+			}
+			defer rl.Close()
+
+			if _, serr := os.Lstat(normTarget); serr == nil {
+				return "", fmt.Errorf("原程序路径 %s 已存在文件，为避免覆盖已取消自动恢复；请直接运行原程序", normTarget)
+			} else if !errors.Is(serr, os.ErrNotExist) {
+				return "", fmt.Errorf("无法检查原程序路径：%w", serr)
+			}
+
+			selfInfo, verr := verifyRegularFileHash(normSelf, nil, cur.BackupSHA256, cur.BackupSize)
+			if verr != nil {
+				return "", fmt.Errorf("当前备份程序完整性校验失败，拒绝恢复：%w", verr)
+			}
+
+			mode := selfInfo.Mode().Perm() | 0700
+			if _, cerr := copyFileAtomic(normSelf, selfInfo, cur.BackupSHA256, cur.BackupSize, normTarget, mode); cerr != nil {
+				if isRenameDestExists(cerr) {
+					return "", fmt.Errorf("恢复过程中原程序路径 %s 意外出现新文件，已拒绝覆盖", normTarget)
+				}
+				return "", fmt.Errorf("从备份恢复原程序失败：%w", cerr)
+			}
+			if _, verr := verifyRegularFileHash(normTarget, nil, cur.BackupSHA256, cur.BackupSize); verr != nil {
+				return "", fmt.Errorf("恢复后原程序完整性校验失败：%w", verr)
+			}
+
+			// Pre-validate staged file before deleting anything; preserve receipt if anomalous.
+			var stagedInfo os.FileInfo
+			if cur.Staged != "" {
+				if _, serr := os.Lstat(cur.Staged); serr == nil {
+					if err := validateOwnedRegularFile(normTarget, cur.TxID, cur.Staged, "staged"); err != nil {
+						return normTarget, nil
+					}
+					si, verr := verifyRegularFileHash(cur.Staged, nil, cur.BinarySHA256, cur.BinarySize)
+					if verr != nil {
+						return normTarget, nil
+					}
+					stagedInfo = si
+				}
+			}
+			if stagedInfo != nil {
+				_ = removeOwnedFileIfSame(normTarget, cur.TxID, cur.Staged, "staged", stagedInfo)
+			}
+			_ = os.Remove(rPath)
+			_ = syncDirPath(dir)
+			log.Printf("已从备份程序 %s 自动恢复中断的 swapping 事务 %s 至 %s", normSelf, cur.TxID, normTarget)
+			return normTarget, nil
+		}()
+		return restored, recErr
+	}
+	return "", nil
+}
+
 // ensureCanStageUpdateLocked refuses to overwrite active, corrupt, mismatched,
 // or ambiguous receipts, while safely recovering orphaned committed, ready-applied,
 // or crashed-staged receipts once the original runner lock is confirmed released.
@@ -832,6 +1136,24 @@ func ensureCanStageUpdateLocked(normTarget string, verifySelfExe bool) error {
 			return fmt.Errorf("已自动补交上一次更新，但旧备份尚未清理完成，请稍后重试")
 		}
 		return fmt.Errorf("检测到未结束的更新事务（事务 %s，阶段 applied），请等待另一实例完成或手动检查回执 %s（备份：%s）", rec.TxID, rPath, rec.Backup)
+	case receiptStageSwapping:
+		recovered, committed, rerr := tryRecoverSwappingReceiptLocked(normTarget, rPath, rec, verifySelfExe)
+		if rerr != nil {
+			return rerr
+		}
+		if !recovered {
+			return fmt.Errorf("检测到未结束的更新事务（事务 %s，阶段 swapping），请人工核对回执 %s 与备份 %s 后再试", rec.TxID, rPath, rec.Backup)
+		}
+		if committed {
+			rec.Stage = receiptStageCommitted
+			if cleaned, invalid := cleanupCommittedReceiptLocked(normTarget, rPath, rec); cleaned {
+				return nil
+			} else if invalid {
+				return fmt.Errorf("补交后的更新回执（%s）关联文件校验异常，已保留现场，请人工确认后手动清理", rPath)
+			}
+			return fmt.Errorf("已自动补交上一次更新，但旧备份尚未清理完成，请稍后重试")
+		}
+		return nil
 	case receiptStageStaged:
 		rl, rerr := tryAcquireUpdateLock(updateRunnerLockPath(normTarget))
 		if rerr != nil {
@@ -843,10 +1165,11 @@ func ensureCanStageUpdateLocked(normTarget string, verifySelfExe bool) error {
 			if err := validateOwnedRegularFile(normTarget, rec.TxID, rec.Staged, "staged"); err != nil {
 				return fmt.Errorf("残留的暂存路径异常（%s），已拒绝删除，请人工确认后清理回执 %s", rec.Staged, rPath)
 			}
-			if _, verr := verifyRegularFileHash(rec.Staged, nil, rec.BinarySHA256, rec.BinarySize); verr != nil {
+			stagedInfo, verr := verifyRegularFileHash(rec.Staged, nil, rec.BinarySHA256, rec.BinarySize)
+			if verr != nil {
 				return fmt.Errorf("残留的暂存文件校验不匹配（%s），已保留现场，请人工确认后清理回执 %s", rec.Staged, rPath)
 			}
-			if rmErr := os.Remove(rec.Staged); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			if rmErr := removeOwnedFileIfSame(normTarget, rec.TxID, rec.Staged, "staged", stagedInfo); rmErr != nil {
 				return fmt.Errorf("无法清理残留的暂存文件 %s：%w", rec.Staged, rmErr)
 			}
 		} else if !errors.Is(serr, os.ErrNotExist) {
@@ -864,6 +1187,11 @@ func ensureCanStageUpdateLocked(normTarget string, verifySelfExe bool) error {
 }
 
 func checkCanStageUpdate(normTarget string, verifySelfExe bool) error {
+	if runtime.GOOS != "windows" {
+		if err := checkUpdateInstallDirPermissions(normTarget); err != nil {
+			return err
+		}
+	}
 	lock, err := acquireUpdateLock(updateLockPath(normTarget))
 	if err != nil {
 		return err
@@ -875,6 +1203,11 @@ func checkCanStageUpdate(normTarget string, verifySelfExe bool) error {
 func stageUpdateReceipt(normTarget string, expectedTargetInfo os.FileInfo, verifySelfExe bool, rec updateReceipt) (*updateFileLock, error) {
 	if err := validateReceiptForStage(rec, normTarget); err != nil || rec.Stage != receiptStageStaged {
 		return nil, errors.New("无效的暂存更新回执")
+	}
+	if runtime.GOOS != "windows" {
+		if err := checkUpdateInstallDirPermissions(normTarget); err != nil {
+			return nil, err
+		}
 	}
 	lock, err := acquireUpdateLock(updateLockPath(normTarget))
 	if err != nil {
@@ -1016,6 +1349,11 @@ func ApplyStagedUpdate(p *PendingUpdate) (swapped bool, err error) {
 	}
 
 	// Verify path shape and identity BEFORE mutating backup or receipt; never delete if identity changed.
+	if runtime.GOOS != "windows" {
+		if err := checkUpdateInstallDirPermissions(normTarget); err != nil {
+			return false, err
+		}
+	}
 	if sinfo, serr := statRegularPinned(p.Staged); serr != nil {
 		return false, fmt.Errorf("待安装文件校验失败（已保留现场）：%w", serr)
 	} else if err := validateOwnedPathShape(normTarget, p.TxID, p.Staged, "staged"); err != nil {
@@ -1061,7 +1399,7 @@ func ApplyStagedUpdate(p *PendingUpdate) (swapped bool, err error) {
 	var backupInfo os.FileInfo
 	if runtime.GOOS != "windows" {
 		mode := curTargetInfo.Mode().Perm() | 0700
-		backupInfo, err = copyFileAtomic(normTarget, curTargetInfo, p.Backup, mode)
+		backupInfo, err = copyFileAtomic(normTarget, curTargetInfo, backupSHA, backupSize, p.Backup, mode)
 		if err != nil {
 			if backupInfo != nil {
 				_ = removeOwnedFileIfSameWithRetry(normTarget, p.TxID, p.Backup, "backup", backupInfo, 3, 50*time.Millisecond)
@@ -1072,19 +1410,34 @@ func ApplyStagedUpdate(p *PendingUpdate) (swapped bool, err error) {
 		if afterBackupBeforeRenameHook != nil {
 			afterBackupBeforeRenameHook()
 		}
-		// Final staged hash FIRST, then target identity immediately before rename
-		// (and re-verified on every retry attempt).
+		targetStillIntact := func() bool {
+			_, err := verifyRegularFileHash(normTarget, curTargetInfo, backupSHA, backupSize)
+			return err == nil
+		}
+		// Final staged hash FIRST, then full target identity + digest check
+		// immediately before rename (and identity re-verified on every retry).
+		// NEVER delete the verified backup unless normTarget is freshly confirmed
+		// to still match the exact original binary digest!
 		if _, err := verifyRegularFileHash(p.Staged, p.StagedInfo, p.BinarySHA256, p.BinarySize); err != nil {
-			_ = removeOwnedFileIfSameWithRetry(normTarget, p.TxID, p.Backup, "backup", backupInfo, 3, 50*time.Millisecond)
+			if targetStillIntact() {
+				_ = removeOwnedFileIfSameWithRetry(normTarget, p.TxID, p.Backup, "backup", backupInfo, 3, 50*time.Millisecond)
+				rec.Stage = receiptStageFailed
+				_ = persistUpdateReceipt(rPath, rec)
+				return false, fmt.Errorf("替换前最终校验暂存文件失败（原程序完好，已保留回执）：%w", err)
+			}
 			rec.Stage = receiptStageFailed
 			_ = persistUpdateReceipt(rPath, rec)
-			return false, fmt.Errorf("替换前最终校验暂存文件失败（已保留现场）：%w", err)
+			return false, fmt.Errorf("替换前最终校验暂存文件失败且原程序状态异常，已保留原程序备份（%s）：%w", p.Backup, err)
 		}
 		if _, err := verifyTargetIdentityLocked(normTarget, curTargetInfo, p.VerifySelfExe); err != nil {
-			_ = removeOwnedFileIfSameWithRetry(normTarget, p.TxID, p.Backup, "backup", backupInfo, 3, 50*time.Millisecond)
 			rec.Stage = receiptStageFailed
 			_ = persistUpdateReceipt(rPath, rec)
-			return false, fmt.Errorf("备份完成后目标程序身份已变更（已保留现场）：%w", err)
+			return false, fmt.Errorf("备份完成后目标程序身份已变更，已保留原程序备份（%s）供恢复：%w", p.Backup, err)
+		}
+		if _, err := verifyRegularFileHash(normTarget, curTargetInfo, backupSHA, backupSize); err != nil {
+			rec.Stage = receiptStageFailed
+			_ = persistUpdateReceipt(rPath, rec)
+			return false, fmt.Errorf("替换前目标程序内容校验失败，已保留原程序备份（%s）供恢复：%w", p.Backup, err)
 		}
 		checkBeforeReplace := func() error {
 			if _, err := verifyTargetIdentityLocked(normTarget, curTargetInfo, p.VerifySelfExe); err != nil {
@@ -1097,10 +1450,14 @@ func ApplyStagedUpdate(p *PendingUpdate) (swapped bool, err error) {
 			return nil
 		}
 		if err := renameReplacingWithCheck(p.Staged, normTarget, checkBeforeReplace); err != nil {
-			// Original normTarget is untouched because copy-before-rename failed atomically.
-			_ = removeOwnedFileIfSameWithRetry(normTarget, p.TxID, p.Backup, "backup", backupInfo, 3, 50*time.Millisecond)
-			abortStagedIfOwned()
-			return false, fmt.Errorf("无法替换新版程序（原程序保持完好）：%w", err)
+			if targetStillIntact() {
+				_ = removeOwnedFileIfSameWithRetry(normTarget, p.TxID, p.Backup, "backup", backupInfo, 3, 50*time.Millisecond)
+				abortStagedIfOwned()
+				return false, fmt.Errorf("无法替换新版程序（原程序保持完好）：%w", err)
+			}
+			rec.Stage = receiptStageFailed
+			_ = persistUpdateReceipt(rPath, rec)
+			return false, fmt.Errorf("无法替换新版程序且原程序状态异常，已保留原程序备份（%s）供恢复：%w", p.Backup, err)
 		}
 	} else {
 		if err := renameNoReplaceWithRetry(normTarget, p.Backup); err != nil {
@@ -1115,14 +1472,22 @@ func ApplyStagedUpdate(p *PendingUpdate) (swapped bool, err error) {
 			afterBackupBeforeRenameHook()
 		}
 		restoreWindowsBackup := func() error {
-			if _, verr := verifyRegularFileHash(p.Backup, backupInfo, backupSHA, backupSize); verr != nil {
+			pinnedBackup, verr := verifyRegularFileHash(p.Backup, backupInfo, backupSHA, backupSize)
+			if verr != nil {
 				return fmt.Errorf("原程序备份校验失败（%w）", verr)
 			}
-			if rerr := renameNoReplaceWithRetry(p.Backup, normTarget); rerr != nil {
+			checkBackup := func() error {
+				_, herr := verifyRegularFileHash(p.Backup, pinnedBackup, backupSHA, backupSize)
+				return herr
+			}
+			if rerr := renameNoReplaceChecked(p.Backup, normTarget, checkBackup); rerr != nil {
 				if isRenameDestExists(rerr) {
 					return errors.New("目标路径已出现新文件，拒绝覆盖")
 				}
 				return rerr
+			}
+			if _, verr := verifyRegularFileHash(normTarget, pinnedBackup, backupSHA, backupSize); verr != nil {
+				return fmt.Errorf("恢复后原程序完整性校验失败（%w）", verr)
 			}
 			return nil
 		}
@@ -1163,9 +1528,118 @@ func ApplyStagedUpdate(p *PendingUpdate) (swapped bool, err error) {
 	}
 	// Re-verify the installed target immediately after rename before marking applied or launching.
 	if _, err := verifyRegularFileHash(normTarget, p.StagedInfo, p.BinarySHA256, p.BinarySize); err != nil {
+		// If normTarget is missing or is STILL our staged inode (e.g. in-place
+		// corruption/truncation), safely roll back to the verified backup right
+		// here under updateLock. Only refuse rollback when an unrelated inode
+		// replaced normTarget so we never overwrite a third-party file.
+		curInfo, serr := statRegularPinned(normTarget)
+		isMissing := errors.Is(serr, os.ErrNotExist)
+		sameStagedInode := serr == nil && p.StagedInfo != nil && os.SameFile(p.StagedInfo, curInfo)
+		if isMissing || sameStagedInode {
+			restoreAfterSwap := func() error {
+				if err := validateOwnedRegularFile(normTarget, p.TxID, p.Backup, "backup"); err != nil {
+					return fmt.Errorf("找不到合法的原程序备份：%w", err)
+				}
+				if _, err := verifyRegularFileHash(p.Backup, backupInfo, backupSHA, backupSize); err != nil {
+					return fmt.Errorf("原程序备份校验失败：%w", err)
+				}
+				checkBackupSame := func() error {
+					_, berr := verifyRegularFileHash(p.Backup, backupInfo, backupSHA, backupSize)
+					if berr != nil {
+						return fmt.Errorf("原程序备份校验失败：%w", berr)
+					}
+					return nil
+				}
+				checkTargetSame := func() error {
+					ti, terr := statRegularPinned(normTarget)
+					if terr != nil || p.StagedInfo == nil || !os.SameFile(p.StagedInfo, ti) {
+						return errors.New("当前目标程序身份已变更")
+					}
+					return nil
+				}
+				if beforeRollbackMoveHook != nil {
+					beforeRollbackMoveHook()
+				}
+				if isMissing {
+					// When normTarget is missing, ALWAYS use atomic no-replace promotion
+					// on BOTH POSIX and Windows so a concurrently reappearing external
+					// file at normTarget can never be overwritten.
+					if rerr := renameNoReplaceChecked(p.Backup, normTarget, checkBackupSame); rerr != nil {
+						if isRenameDestExists(rerr) {
+							return errors.New("回滚时目标路径意外出现新文件，已拒绝覆盖")
+						}
+						return rerr
+					}
+				} else if runtime.GOOS != "windows" {
+					// Keep an open fd pinned to the staged inode across rename so the
+					// kernel cannot recycle its inode number mid-check.
+					var pinnedTarget *os.File
+					if f, oerr := os.Open(normTarget); oerr == nil {
+						if fi, serr := f.Stat(); serr == nil && os.SameFile(p.StagedInfo, fi) {
+							pinnedTarget = f
+						} else {
+							_ = f.Close()
+						}
+					}
+					if pinnedTarget != nil {
+						defer pinnedTarget.Close()
+					}
+					checkBoth := func() error {
+						if err := checkBackupSame(); err != nil {
+							return err
+						}
+						return checkTargetSame()
+					}
+					if rerr := renameReplacingWithCheck(p.Backup, normTarget, checkBoth); rerr != nil {
+						return rerr
+					}
+				} else {
+					failedPath, ferr := expectedOwnedPath(normTarget, p.TxID, "failed")
+					if ferr != nil {
+						return ferr
+					}
+					if rerr := renameNoReplaceChecked(normTarget, failedPath, checkTargetSame); rerr != nil {
+						return rerr
+					}
+					if rerr := renameNoReplaceChecked(p.Backup, normTarget, checkBackupSame); rerr != nil {
+						if !isRenameDestExists(rerr) {
+							checkFailedSame := func() error {
+								fi, ferr := statRegularPinned(failedPath)
+								if ferr != nil || p.StagedInfo == nil || !os.SameFile(p.StagedInfo, fi) {
+									return errors.New("失败程序文件身份已变更")
+								}
+								return nil
+							}
+							if restoreErr := renameNoReplaceChecked(failedPath, normTarget, checkFailedSame); restoreErr == nil {
+								if ti, terr := statRegularPinned(normTarget); terr != nil || p.StagedInfo == nil || !os.SameFile(p.StagedInfo, ti) {
+									log.Printf("警告：回迁失败程序后身份校验异常，保留现场与备份 %s", p.Backup)
+								}
+							}
+						}
+						return rerr
+					}
+					_ = removeOwnedFileIfSameWithRetry(normTarget, p.TxID, failedPath, "failed", p.StagedInfo, 3, 50*time.Millisecond)
+				}
+				if _, verr := verifyRegularFileHash(normTarget, backupInfo, backupSHA, backupSize); verr != nil {
+					return fmt.Errorf("回滚后原程序完整性校验失败：%w", verr)
+				}
+				return syncDirPath(filepath.Dir(normTarget))
+			}
+			if rbErr := restoreAfterSwap(); rbErr == nil {
+				_ = os.Remove(readyPath)
+				_ = os.Remove(failPath)
+				_ = os.Remove(rPath)
+				_ = syncDirPath(filepath.Dir(rPath))
+				return false, fmt.Errorf("替换后目标程序完整性校验失败（已自动回滚原程序）：%w", err)
+			} else {
+				rec.Stage = receiptStageRollbackFailed
+				_ = persistUpdateReceipt(rPath, rec)
+				return false, fmt.Errorf("替换后目标程序完整性校验失败（%w），且自动回滚失败（%v）；原程序备份位于：%s", err, rbErr, p.Backup)
+			}
+		}
 		rec.Stage = receiptStageRollbackFailed
 		_ = persistUpdateReceipt(rPath, rec)
-		return false, fmt.Errorf("替换后目标程序完整性校验失败，已保留现场并禁止启动（原程序备份位于：%s）：%w", p.Backup, err)
+		return false, fmt.Errorf("替换后目标程序已被外部文件替换，为避免覆盖未知文件已拒绝回滚（原程序备份位于：%s）：%w", p.Backup, err)
 	}
 	if err := syncDirPath(filepath.Dir(normTarget)); err != nil {
 		return true, fmt.Errorf("新版程序已替换，但同步目标目录失败：%w", err)
@@ -1261,30 +1735,71 @@ func RollbackStagedUpdate(p *PendingUpdate) error {
 		return fmt.Errorf("原版本备份完整性校验失败，已拒绝回滚：%w", err)
 	}
 
+	targetMissing := false
 	if _, statErr := os.Lstat(normTarget); statErr == nil {
 		if _, err := verifyRegularFileHash(normTarget, p.StagedInfo, p.BinarySHA256, p.BinarySize); err != nil {
-			return fmt.Errorf("当前目标程序已不再属于本次更新事务，已拒绝回滚：%w", err)
+			// Allow rolling back our own staged inode even if it was corrupted
+			// in-place after swap, while still refusing to overwrite any unrelated file.
+			curInfo, pinErr := statRegularPinned(normTarget)
+			if pinErr != nil || p.StagedInfo == nil || !os.SameFile(p.StagedInfo, curInfo) {
+				return fmt.Errorf("当前目标程序已不再属于本次更新事务，已拒绝回滚：%w", err)
+			}
 		}
-	} else if !errors.Is(statErr, os.ErrNotExist) {
+	} else if errors.Is(statErr, os.ErrNotExist) {
+		targetMissing = true
+	} else {
 		return fmt.Errorf("无法检查当前目标程序：%w", statErr)
 	}
 
-	if runtime.GOOS != "windows" {
-		// On POSIX, renaming p.Backup directly onto normTarget is atomic and
-		// never leaves normTarget missing even if power is lost mid-rollback.
-		// Re-check target identity on every retry attempt.
-		checkRollbackTarget := func() error {
-			if _, serr := os.Lstat(normTarget); serr == nil {
-				tinfo, err := statRegularPinned(normTarget)
-				if err != nil || (p.StagedInfo != nil && !os.SameFile(p.StagedInfo, tinfo)) {
-					return errors.New("当前目标程序身份已变更")
-				}
-			} else if !errors.Is(serr, os.ErrNotExist) {
-				return serr
-			}
-			return nil
+	checkBackupSame := func() error {
+		_, berr := verifyRegularFileHash(p.Backup, p.BackupInfo, p.BackupSHA256, p.BackupSize)
+		if berr != nil {
+			return fmt.Errorf("原版本备份校验失败：%w", berr)
 		}
-		if err := renameReplacingWithCheck(p.Backup, normTarget, checkRollbackTarget); err != nil {
+		return nil
+	}
+	checkTargetSame := func() error {
+		tinfo, err := statRegularPinned(normTarget)
+		if err != nil || (p.StagedInfo != nil && !os.SameFile(p.StagedInfo, tinfo)) {
+			return errors.New("当前目标程序身份已变更")
+		}
+		return nil
+	}
+	if beforeRollbackMoveHook != nil {
+		beforeRollbackMoveHook()
+	}
+
+	if targetMissing {
+		// Always use no-replace promotion when normTarget is missing so a newly
+		// appeared external file is never overwritten on either POSIX or Windows.
+		if err := renameNoReplaceChecked(p.Backup, normTarget, checkBackupSame); err != nil {
+			markRollbackFailed(rPath, p.TxID)
+			if isRenameDestExists(err) {
+				return fmt.Errorf("回滚时目标路径意外出现新文件，已保留现场并拒绝覆盖；原版本备份仍位于：%s", p.Backup)
+			}
+			return fmt.Errorf("无法恢复原版本备份（%w），原版本备份仍位于：%s", err, p.Backup)
+		}
+	} else if runtime.GOOS != "windows" {
+		// Pin an open read-only handle on the staged inode across rename so the
+		// inode cannot be recycled mid-check on POSIX.
+		var pinnedTarget *os.File
+		if f, oerr := os.Open(normTarget); oerr == nil {
+			if fi, serr := f.Stat(); serr == nil && (p.StagedInfo == nil || os.SameFile(p.StagedInfo, fi)) {
+				pinnedTarget = f
+			} else {
+				_ = f.Close()
+			}
+		}
+		if pinnedTarget != nil {
+			defer pinnedTarget.Close()
+		}
+		checkRollback := func() error {
+			if err := checkBackupSame(); err != nil {
+				return err
+			}
+			return checkTargetSame()
+		}
+		if err := renameReplacingWithCheck(p.Backup, normTarget, checkRollback); err != nil {
 			markRollbackFailed(rPath, p.TxID)
 			return fmt.Errorf("无法恢复原版本备份（%w），原版本备份仍位于：%s", err, p.Backup)
 		}
@@ -1293,17 +1808,24 @@ func RollbackStagedUpdate(p *PendingUpdate) error {
 		if err != nil {
 			return err
 		}
-		movedFailed := false
-		if _, statErr := os.Lstat(normTarget); statErr == nil {
-			if err := renameNoReplaceWithRetry(normTarget, failedPath); err != nil {
-				markRollbackFailed(rPath, p.TxID)
-				return fmt.Errorf("无法移开失败的新版程序（%w），原版本备份仍位于：%s", err, p.Backup)
-			}
-			movedFailed = true
+		if err := renameNoReplaceChecked(normTarget, failedPath, checkTargetSame); err != nil {
+			markRollbackFailed(rPath, p.TxID)
+			return fmt.Errorf("无法移开失败的新版程序（%w），原版本备份仍位于：%s", err, p.Backup)
 		}
-		if err := renameNoReplaceWithRetry(p.Backup, normTarget); err != nil {
-			if movedFailed && !isRenameDestExists(err) {
-				_ = renameNoReplaceWithRetry(failedPath, normTarget)
+		if err := renameNoReplaceChecked(p.Backup, normTarget, checkBackupSame); err != nil {
+			if !isRenameDestExists(err) {
+				checkFailedSame := func() error {
+					fi, ferr := statRegularPinned(failedPath)
+					if ferr != nil || p.StagedInfo == nil || !os.SameFile(p.StagedInfo, fi) {
+						return errors.New("失败程序文件身份已变更")
+					}
+					return nil
+				}
+				if restoreErr := renameNoReplaceChecked(failedPath, normTarget, checkFailedSame); restoreErr == nil {
+					if ti, terr := statRegularPinned(normTarget); terr != nil || p.StagedInfo == nil || !os.SameFile(p.StagedInfo, ti) {
+						log.Printf("警告：回迁失败程序后身份校验异常，保留现场与备份 %s", p.Backup)
+					}
+				}
 			}
 			markRollbackFailed(rPath, p.TxID)
 			if isRenameDestExists(err) {
@@ -1311,9 +1833,13 @@ func RollbackStagedUpdate(p *PendingUpdate) error {
 			}
 			return fmt.Errorf("无法恢复原版本备份（%w），原版本备份仍位于：%s", err, p.Backup)
 		}
-		if movedFailed {
-			_ = removeOwnedFileIfSameWithRetry(normTarget, p.TxID, failedPath, "failed", p.StagedInfo, 3, 100*time.Millisecond)
-		}
+		_ = removeOwnedFileIfSameWithRetry(normTarget, p.TxID, failedPath, "failed", p.StagedInfo, 3, 100*time.Millisecond)
+	}
+
+	// Re-verify the restored normTarget digest before syncing & deleting receipt/markers.
+	if _, err := verifyRegularFileHash(normTarget, p.BackupInfo, p.BackupSHA256, p.BackupSize); err != nil {
+		markRollbackFailed(rPath, p.TxID)
+		return fmt.Errorf("回滚后原版本完整性校验失败（%w）；已保留回执以便排查：%s", err, rPath)
 	}
 
 	// Ensure the restored normTarget is durably synced before deleting receipt/markers.
@@ -1483,6 +2009,92 @@ func WaitAndCommitStartedUpdate(p *PendingUpdate, cmd *exec.Cmd, timeout time.Du
 	}
 }
 
+// WriteUpdateReadyMarker performs the synchronous startup handshake phase of
+// MarkUpdateReadyAndCleanup, cleanly separating permanent version/integrity
+// mismatches (where a child spawned by an active update should report failure
+// and exit so the waiting parent rolls back instead of stranding in "applied")
+// from transient I/O or lock errors that can be retried in the background.
+func WriteUpdateReadyMarker(exePath, expectedTxID string) (permanentErr error, retryableErr error) {
+	_, _, permErr, retryErr := writeUpdateReadyMarkerInternal(exePath, expectedTxID, true)
+	return permErr, retryErr
+}
+
+func writeUpdateReadyMarkerInternal(exePath, expectedTxID string, verifySelfExe bool) (txID string, stage string, permanentErr error, retryableErr error) {
+	if exePath == "" {
+		return "", "", nil, nil
+	}
+	normTarget := normalizeTargetPath(exePath)
+	if normTarget == "" {
+		return "", "", nil, nil
+	}
+	rPath := updateReceiptPath(normTarget)
+	if _, err := os.Lstat(rPath); errors.Is(err, os.ErrNotExist) {
+		return "", "", nil, nil
+	}
+	if runtime.GOOS != "windows" {
+		if err := checkUpdateInstallDirPermissions(normTarget); err != nil {
+			log.Printf("警告：跳过全局可写目录内的更新回执恢复：%v", err)
+			return "", "", err, nil
+		}
+	}
+	readyPath := updateReadyPath(normTarget)
+
+	lock, err := acquireUpdateLock(updateLockPath(normTarget))
+	if err != nil {
+		log.Printf("警告：无法获取更新锁以核对回执：%v", err)
+		return "", "", nil, err
+	}
+	defer lock.Close()
+
+	rec, err := readUpdateReceipt(rPath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("警告：更新事务回执 %s 损坏，已保留原文件且未执行清理：%v", rPath, err)
+			return "", "", err, nil
+		}
+		return "", "", nil, nil
+	}
+	if err := validateReceiptForStage(rec, normTarget); err != nil {
+		log.Printf("警告：更新事务回执不完整或不匹配（%v），已跳过清理", err)
+		return "", "", err, nil
+	}
+	if expectedTxID != "" && rec.TxID != expectedTxID {
+		return "", "", errors.New("更新事务标识与当前回执不匹配"), nil
+	}
+	if rec.Stage == receiptStageSwapping {
+		recovered, committed, rerr := tryRecoverSwappingReceiptLocked(normTarget, rPath, rec, verifySelfExe)
+		if rerr != nil {
+			log.Printf("警告：启动时恢复中断的 swapping 更新事务失败：%v", rerr)
+			return "", "", nil, rerr
+		}
+		if recovered && committed {
+			return rec.TxID, receiptStageCommitted, nil, nil
+		}
+		return "", "", nil, nil
+	}
+	if rec.Stage == receiptStageApplied {
+		if rec.Version != contract.Version {
+			err := fmt.Errorf("当前运行版本（%s）与更新回执版本（%s）不一致", contract.Version, rec.Version)
+			log.Printf("警告：%v，保留备份文件", err)
+			return "", "", err, nil
+		}
+		if _, err := verifyTargetIdentityLocked(normTarget, nil, verifySelfExe); err != nil {
+			log.Printf("警告：目标程序身份校验失败，跳过更新就绪标记：%v", err)
+			return "", "", err, nil
+		}
+		// Mandatory digest verification (never skipped when fields are absent).
+		if _, err := verifyRegularFileHash(normTarget, nil, rec.BinarySHA256, rec.BinarySize); err != nil {
+			log.Printf("警告：目标程序摘要与更新回执不一致，跳过就绪标记：%v", err)
+			return "", "", err, nil
+		}
+		if err := writeFileAtomic(readyPath, []byte(rec.TxID), 0600); err != nil {
+			log.Printf("警告：写入更新就绪标记失败：%v", err)
+			return rec.TxID, rec.Stage, nil, err
+		}
+	}
+	return rec.TxID, rec.Stage, nil, nil
+}
+
 // MarkUpdateReadyAndCleanup runs in the newly started process AFTER its local
 // console listener and platform/tray UI are initialized. It writes the ready
 // marker under the target lock for a strictly validated "applied" update, polls
@@ -1507,55 +2119,28 @@ func markUpdateReadyAndCleanupWithTimeout(exePath, expectedTxID string, waitComm
 	if _, err := os.Lstat(rPath); errors.Is(err, os.ErrNotExist) {
 		return
 	}
-
-	readyPath := updateReadyPath(normTarget)
-
-	inspectAndMarkReady := func() (txID string, stage string, ok bool) {
-		lock, err := acquireUpdateLock(updateLockPath(normTarget))
-		if err != nil {
-			log.Printf("警告：无法获取更新锁以核对回执：%v", err)
-			return "", "", false
+	if runtime.GOOS != "windows" {
+		if err := checkUpdateInstallDirPermissions(normTarget); err != nil {
+			log.Printf("警告：跳过全局可写目录内的更新清理：%v", err)
+			return
 		}
-		defer lock.Close()
-
-		rec, err := readUpdateReceipt(rPath)
-		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				log.Printf("警告：更新事务回执 %s 损坏，已保留原文件且未执行清理：%v", rPath, err)
-			}
-			return "", "", false
-		}
-		if err := validateReceiptForStage(rec, normTarget); err != nil {
-			log.Printf("警告：更新事务回执不完整或不匹配（%v），已跳过清理", err)
-			return "", "", false
-		}
-		if expectedTxID != "" && rec.TxID != expectedTxID {
-			return "", "", false
-		}
-		if rec.Stage == receiptStageApplied {
-			if rec.Version != contract.Version {
-				log.Printf("警告：当前运行版本（%s）与更新回执版本（%s）不一致，保留备份文件", contract.Version, rec.Version)
-				return "", "", false
-			}
-			if _, err := verifyTargetIdentityLocked(normTarget, nil, verifySelfExe); err != nil {
-				log.Printf("警告：当前运行进程与目标程序不一致，跳过更新就绪标记：%v", err)
-				return "", "", false
-			}
-			// Mandatory digest verification (never skipped when fields are absent).
-			if _, err := verifyRegularFileHash(normTarget, nil, rec.BinarySHA256, rec.BinarySize); err != nil {
-				log.Printf("警告：目标程序摘要与更新回执不一致，跳过就绪标记：%v", err)
-				return "", "", false
-			}
-			if err := writeFileAtomic(readyPath, []byte(rec.TxID), 0600); err != nil {
-				log.Printf("警告：写入更新就绪标记失败：%v", err)
-				return "", "", false
-			}
-		}
-		return rec.TxID, rec.Stage, true
 	}
 
-	txID, stage, ok := inspectAndMarkReady()
-	if !ok {
+	var txID, stage string
+	for attempt := 0; attempt < 5; attempt++ {
+		var permErr, retryErr error
+		txID, stage, permErr, retryErr = writeUpdateReadyMarkerInternal(exePath, expectedTxID, verifySelfExe)
+		if permErr != nil {
+			return
+		}
+		if retryErr == nil {
+			break
+		}
+		if attempt < 4 {
+			time.Sleep(150 * time.Millisecond)
+		}
+	}
+	if txID == "" {
 		return
 	}
 	if stage == receiptStageApplied {

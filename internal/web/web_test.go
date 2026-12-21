@@ -67,4 +67,14 @@ func TestRenderedAssetsVersionCSPAndDOMIntegrity(t *testing.T) {
 			t.Errorf("app.js references missing DOM id %q", m[1])
 		}
 	}
+	pwdTargetRe := regexp.MustCompile(`data-pwd-target="([^"]+)"`)
+	pwdTargets := pwdTargetRe.FindAllStringSubmatch(htmlBody, -1)
+	if len(pwdTargets) == 0 {
+		t.Fatal("expected password visibility toggle controls in index.html")
+	}
+	for _, m := range pwdTargets {
+		if !ids[m[1]] {
+			t.Errorf("index.html data-pwd-target references missing DOM id %q", m[1])
+		}
+	}
 }
