@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="LinkPort — Self-hosted Zero-Trust FRP Tunnel Gateway &amp; Desktop Tray Client">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1519"/>
+      <stop offset="52%" stop-color="#10252a"/>
+      <stop offset="100%" stop-color="#0e1e24"/>
+    </linearGradient>
+    <radialGradient id="glowLeft" cx="18%" cy="45%" r="42%">
+      <stop offset="0%" stop-color="#19b885" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#19b885" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowRight" cx="84%" cy="50%" r="44%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="badgeBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#155e4a"/>
+      <stop offset="100%" stop-color="#0f3d33"/>
+    </linearGradient>
+    <linearGradient id="accentLine" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#6ee7b7" stop-opacity="0.15"/>
+      <stop offset="50%" stop-color="#6ee7b7" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.95"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#94a3b8" stroke-opacity="0.06" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <!-- Card frame -->
+  <rect x="8" y="8" width="1184" height="304" rx="22" fill="url(#bg)" stroke="#1f3a42" stroke-width="1.5"/>
+  <rect x="8" y="8" width="1184" height="304" rx="22" fill="url(#grid)"/>
+  <rect x="8" y="8" width="1184" height="304" rx="22" fill="url(#glowLeft)"/>
+  <rect x="8" y="8" width="1184" height="304" rx="22" fill="url(#glowRight)"/>
+
+  <!-- Left monogram badge matching Windows tray LP icon -->
+  <g transform="translate(74, 88)">
+    <rect x="0" y="0" width="112" height="112" rx="26" fill="url(#badgeBg)" stroke="#34d399" stroke-opacity="0.55" stroke-width="2"/>
+    <rect x="8" y="8" width="96" height="96" rx="20" fill="none" stroke="#a7f3d0" stroke-opacity="0.14" stroke-width="1"/>
+    <!-- L -->
+    <path d="M24 27 H38 V72 H54 V85 H24 Z" fill="#a7f3d0"/>
+    <!-- P -->
+    <path d="M60 27 H80 C89 27 94 33 94 42 C94 51 89 57 80 57 H73 V85 H60 Z M73 38 V46 H78 C81 46 82 44.5 82 42 C82 39.5 81 38 78 38 Z" fill="#6ee7b7"/>
+    <!-- Live green status dot -->
+    <circle cx="96" cy="96" r="10" fill="#0b1519"/>
+    <circle cx="96" cy="96" r="6" fill="#34d399"/>
+  </g>
+
+  <!-- Title & subtitle -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+    <text x="218" y="138" font-size="56" font-weight="700" fill="#f8fafc" letter-spacing="-1">LinkPort</text>
+    <rect x="466" y="101" width="76" height="30" rx="15" fill="#134e4a" stroke="#34d399" stroke-opacity="0.55" stroke-width="1"/>
+    <text x="504" y="121" text-anchor="middle" font-size="14" font-weight="600" fill="#a7f3d0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">v3.3.0</text>
+    <text x="218" y="178" font-size="22" font-weight="500" fill="#cbd5e1">私有零信任 FRP 隧道网关 &amp; 系统托盘桌面端</text>
+    <text x="218" y="210" font-size="14.5" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">Self-hosted Zero-Trust Reverse Tunnel · 127.0.0.1 Isolation · HTTP &amp; STCP over WSS</text>
+  </g>
+
+  <!-- Subtle feature pills -->
+  <g transform="translate(218, 234)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="12.5" font-weight="500">
+    <rect x="0" y="0" width="128" height="28" rx="14" fill="#132b31" stroke="#2dd4bf" stroke-opacity="0.35"/>
+    <text x="64" y="18.5" text-anchor="middle" fill="#99f6e4">127.0.0.1 强隔离</text>
+
+    <rect x="140" y="0" width="132" height="28" rx="14" fill="#132b31" stroke="#38bdf8" stroke-opacity="0.35"/>
+    <text x="206" y="18.5" text-anchor="middle" fill="#bae6fd">独立子域 + 鉴权</text>
+
+    <rect x="284" y="0" width="118" height="28" rx="14" fill="#132b31" stroke="#34d399" stroke-opacity="0.35"/>
+    <text x="343" y="18.5" text-anchor="middle" fill="#bbf7d0">私密 STCP 映射</text>
+
+    <rect x="414" y="0" width="126" height="28" rx="14" fill="#132b31" stroke="#a78bfa" stroke-opacity="0.35"/>
+    <text x="477" y="18.5" text-anchor="middle" fill="#ddd6fe">托盘挂机 &amp; 自更新</text>
+  </g>
+
+  <!-- Right side minimal tunnel topology visual -->
+  <g transform="translate(822, 66)">
+    <!-- Outer subtle container -->
+    <rect x="0" y="0" width="318" height="188" rx="16" fill="#091317" fill-opacity="0.72" stroke="#1e3a44" stroke-width="1"/>
+
+    <!-- Top node: Browser / External -->
+    <rect x="22" y="20" width="118" height="44" rx="10" fill="#11242b" stroke="#38bdf8" stroke-opacity="0.5"/>
+    <text x="81" y="39" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="600" fill="#e0f2fe">Browser / Client</text>
+    <text x="81" y="54" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#7dd3fc">HTTPS + Cookie</text>
+
+    <!-- Middle node: Portal Gateway -->
+    <rect x="176" y="20" width="120" height="44" rx="10" fill="#12312d" stroke="#34d399" stroke-opacity="0.65"/>
+    <text x="236" y="39" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="600" fill="#d1fae5">LinkPort Portal</text>
+    <text x="236" y="54" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#6ee7b7">Auth + frps</text>
+
+    <!-- Arrow Browser -> Portal -->
+    <line x1="140" y1="42" x2="174" y2="42" stroke="#38bdf8" stroke-width="1.8"/>
+    <polygon points="175,42 168,38 168,46" fill="#38bdf8"/>
+
+    <!-- Vertical WSS tunnel -->
+    <path d="M 236 122 L 236 67" stroke="url(#accentLine)" stroke-width="2.2" stroke-dasharray="4 3"/>
+    <polygon points="236,64 231,72 241,72" fill="#6ee7b7"/>
+    <rect x="176" y="83" width="120" height="22" rx="11" fill="#0d2626" stroke="#34d399" stroke-opacity="0.35"/>
+    <text x="236" y="98" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#a7f3d0">Outbound WSS :443</text>
+
+    <!-- Bottom right node: Desktop Tray -->
+    <rect x="176" y="124" width="120" height="44" rx="10" fill="#11242b" stroke="#2dd4bf" stroke-opacity="0.55"/>
+    <text x="236" y="143" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="600" fill="#ccfbf1">Desktop Tray</text>
+    <text x="236" y="158" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#5eead4">frpc + DPAPI</text>
+
+    <!-- Bottom left node: Local 127.0.0.1 -->
+    <rect x="22" y="124" width="118" height="44" rx="10" fill="#162129" stroke="#94a3b8" stroke-opacity="0.4"/>
+    <text x="81" y="143" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11.5" font-weight="600" fill="#f1f5f9">Local Service</text>
+    <text x="81" y="158" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#94a3b8">127.0.0.1:PORT</text>
+
+    <!-- Arrow Desktop -> Local -->
+    <line x1="176" y1="146" x2="143" y2="146" stroke="#5eead4" stroke-width="1.8"/>
+    <polygon points="140,146 147,142 147,150" fill="#5eead4"/>
+  </g>
+</svg>
