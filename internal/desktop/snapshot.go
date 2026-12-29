@@ -8,6 +8,21 @@ import (
 	"linkport/internal/contract"
 )
 
+// Caller holds a.mu so heartbeat fields and the job belong to one generation.
+func pubJobView(p *pubJob) localPubView {
+	st := p.handle.Status()
+	view := localPubView{Phase: st.Phase, Running: st.Running, Online: st.Online, LocalAddr: st.LocalAddr, Error: st.Error}
+	if !p.startedAt.IsZero() {
+		view.StartedAt = p.startedAt.Unix()
+	}
+	if !p.lastHeartbeatAt.IsZero() {
+		view.HeartbeatObserved = true
+		view.HeartbeatOnline = p.heartbeatOnline
+		view.LastHeartbeatAt = p.lastHeartbeatAt.Unix()
+	}
+	return view
+}
+
 func (a *App) buildLocalSnapshot() []byte {
 	autoSupported := a.autostart != nil && a.autostart.Supported()
 	autoEnabled := false
@@ -35,19 +50,15 @@ func (a *App) buildLocalSnapshot() []byte {
 	}
 
 	for id, p := range a.pubs {
-		st := p.handle.Status()
-		pubs[id] = localPubView{
-			Phase:     st.Phase,
-			Running:   st.Running,
-			Online:    st.Online,
-			LocalAddr: st.LocalAddr,
-			AutoStart: isApprovedPub(id),
-			Error:     st.Error,
-		}
+		view := pubJobView(p)
+		view.AutoStart = isApprovedPub(id)
+		view.Target = a.targetHealthLocked(id)
+		pubs[id] = view
 	}
 	for id, note := range a.pubNotes {
 		if _, exists := pubs[id]; !exists {
 			pubs[id] = localPubView{
+				Target:     a.targetHealthLocked(id),
 				Phase:      note.Phase,
 				AutoStart:  isApprovedPub(id),
 				Blocked:    note.Blocked,
@@ -65,6 +76,7 @@ func (a *App) buildLocalSnapshot() []byte {
 			}
 			if _, exists := pubs[id]; !exists {
 				pubs[id] = localPubView{
+					Target:    a.targetHealthLocked(id),
 					Phase:     "等待协调",
 					AutoStart: true,
 				}
@@ -90,9 +102,12 @@ func (a *App) buildLocalSnapshot() []byte {
 	for id, note := range a.visNotes {
 		if _, exists := visitors[id]; !exists {
 			visitors[id] = localVisView{
-				Phase:     note.Phase,
-				AutoStart: isApprovedVis(id),
-				Error:     note.Error,
+				Phase:      note.Phase,
+				AutoStart:  isApprovedVis(id),
+				NeedsOK:    note.NeedsOK,
+				RetryCount: note.RetryCount,
+				NextRetry:  note.NextRetry,
+				Error:      note.Error,
 			}
 		}
 	}
@@ -115,6 +130,7 @@ func (a *App) buildLocalSnapshot() []byte {
 		"authenticated":                 a.hasInteractive || a.hasDeviceSess,
 		"user":                          a.user,
 		"deviceBound":                   a.hasDevice,
+		"bindingWarning":                a.bindingWarning,
 		"deviceId":                      a.device.DeviceID,
 		"persistentCredentialSupported": a.credStore.Supported(),
 		"dpapiSupported":                a.credStore.Supported(),

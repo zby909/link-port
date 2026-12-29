@@ -11,6 +11,19 @@ import (
 	"testing"
 )
 
+func TestUnavailableStoreNeverConfirmsClear(t *testing.T) {
+	s := unavailableStore{cause: errors.New("security unavailable")}
+	if s.Supported() {
+		t.Fatal("missing backend advertised as available")
+	}
+	_, loadErr := s.Load()
+	for _, err := range []error{loadErr, s.Save(ProtectedDevice{}), s.Clear()} {
+		if !errors.Is(err, ErrBackendUnavailable) || err == ErrBackendUnavailable || errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected wrapped backend error, got %v", err)
+		}
+	}
+}
+
 func TestCredentialStoreRoundTrip(t *testing.T) {
 	if runtime.GOOS == "darwin" {
 		// macOS Keychain integration is tested against an isolated temporary

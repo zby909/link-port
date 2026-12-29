@@ -172,6 +172,7 @@ func (p *loopbackVisitorPlugin) Close() error {
 }
 
 type PublishOptions struct {
+	Context      context.Context // Optional lifetime of the tunnel, including registration.
 	PortalURL    string
 	ServiceID    string
 	FRPUser      string
@@ -187,6 +188,7 @@ type PublishOptions struct {
 }
 
 type VisitorOptions struct {
+	Context        context.Context // Optional lifetime of the tunnel, including listener setup.
 	PortalURL      string
 	GrantID        string
 	ServiceID      string
@@ -352,6 +354,12 @@ func makeConnectorCreator() func(context.Context, *v1.ClientCommonConfig) client
 // StartPublisher launches an embedded frpc tunnel for a single loopback-only
 // (127.0.0.1) HTTP or STCP service.
 func StartPublisher(opts PublishOptions) (*Handle, error) {
+	if opts.Context == nil {
+		opts.Context = context.Background()
+	}
+	if err := opts.Context.Err(); err != nil {
+		return nil, err
+	}
 	if opts.LocalPort < 1 || opts.LocalPort > 65535 {
 		return nil, errors.New("本机端口必须在 1 至 65535 之间")
 	}
@@ -402,6 +410,9 @@ func StartPublisher(opts PublishOptions) (*Handle, error) {
 		}
 		// Pre-warm work connections matching browser parallelism so concurrent
 		// JS/CSS/API requests do not stall waiting for ReqWorkConn round trips.
+		// Advertise header isolation only for the HTTP plugin. The FRP login
+		// metadata is opaque to old Portals and separate from contract.Input.
+		common.Metadatas[proxyErrorCapability] = "1"
 		common.Transport.PoolCount = httpPublisherPoolCount
 		p := &v1.HTTPProxyConfig{
 			ProxyBaseConfig: v1.ProxyBaseConfig{
@@ -446,7 +457,7 @@ func StartPublisher(opts PublishOptions) (*Handle, error) {
 		return nil, fmt.Errorf("初始化隧道客户端失败: %w", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(opts.Context)
 	h := &Handle{
 		svc:    svc,
 		cancel: cancel,
@@ -528,8 +539,15 @@ func StartPublisher(opts PublishOptions) (*Handle, error) {
 	// Wait briefly for initial proxy registration or early failure.
 	// If still connecting after 4s, keep Phase="正在连接" and Online=false
 	// (never falsely report Online=true before frp confirms "running").
-	deadline := time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadline) {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(4 * time.Second)
+	defer deadline.Stop()
+	for {
+		if err := opts.Context.Err(); err != nil {
+			h.Stop()
+			return nil, err
+		}
 		st := h.Status()
 		if st.Online {
 			return h, nil
@@ -549,15 +567,32 @@ func StartPublisher(opts PublishOptions) (*Handle, error) {
 			}
 			return nil, errors.New(msg)
 		}
-		time.Sleep(50 * time.Millisecond)
+		select {
+		case <-opts.Context.Done():
+			h.Stop()
+			return nil, opts.Context.Err()
+		case <-deadline.C:
+			if err := opts.Context.Err(); err != nil {
+				h.Stop()
+				return nil, err
+			}
+			return h, nil
+		case <-h.done:
+		case <-ticker.C:
+		}
 	}
-	return h, nil
 }
 
 // StartVisitor launches an embedded frpc STCP visitor bound strictly to 127.0.0.1
 // via the official linkport_loopback Visitor Plugin (zero port-probe race, zero
 // false online reporting).
 func StartVisitor(opts VisitorOptions) (*Handle, error) {
+	if opts.Context == nil {
+		opts.Context = context.Background()
+	}
+	if err := opts.Context.Err(); err != nil {
+		return nil, err
+	}
 	if opts.FRPUser == "" || opts.FRPToken == "" || opts.ServerUser == "" || opts.ServerName == "" || opts.SecretKey == "" {
 		return nil, errors.New("缺少 TCP 接入授权信息")
 	}
@@ -613,7 +648,7 @@ func StartVisitor(opts VisitorOptions) (*Handle, error) {
 		return nil, fmt.Errorf("初始化 TCP 接入客户端失败: %w", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(opts.Context)
 	h := &Handle{
 		svc:    svc,
 		cancel: cancel,
@@ -708,7 +743,14 @@ func StartVisitor(opts VisitorOptions) (*Handle, error) {
 	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
 	select {
+	case <-opts.Context.Done():
+		h.Stop()
+		return nil, opts.Context.Err()
 	case ev := <-initialCh:
+		if err := opts.Context.Err(); err != nil {
+			h.Stop()
+			return nil, err
+		}
 		if ev.kind != visitorEventStarted || ev.err != nil {
 			h.Stop()
 			if ev.err != nil {
@@ -726,6 +768,9 @@ func StartVisitor(opts VisitorOptions) (*Handle, error) {
 		h.mu.Unlock()
 		return h, nil
 	case <-h.done:
+		if err := opts.Context.Err(); err != nil {
+			return nil, err
+		}
 		st := h.Status()
 		msg := st.Error
 		if msg == "" {

@@ -34,6 +34,7 @@ jobs:
             echo "$unfmt"
             exit 1
           fi
+          node --check internal/web/ui/qr.js
           node --check internal/web/ui/app.js
 
       - name: Run go vet and test suite (with race detector)
@@ -45,7 +46,7 @@ jobs:
           # when TestEndToEndFRPHTTPAndTCP cancels a live SSE stream mid-read; run that
           # single full-frps E2E test without -race right after so all behavior is verified.
           if ! {
-            go test -race -count=1 ./cmd/... ./internal/contract ./internal/credential ./internal/desktop ./internal/tunnel ./internal/web &&
+            go test -race -count=1 ./cmd/... ./internal/contract ./internal/credential ./internal/desktop ./internal/tunnel ./internal/web/... &&
             go test -race -count=1 -skip '^TestEndToEndFRPHTTPAndTCP$' ./internal/control &&
             go test -count=1 -run '^TestEndToEndFRPHTTPAndTCP$' ./internal/control
           } 2>&1 | tee /tmp/go-test.log; then
@@ -97,7 +98,7 @@ jobs:
         shell: pwsh
         run: |
           go vet ./cmd/desk ./internal/credential ./internal/desktop
-          go test -count=1 ./cmd/desk ./internal/contract ./internal/credential ./internal/desktop ./internal/web
+          go test -count=1 ./cmd/desk ./internal/contract ./internal/credential ./internal/desktop ./internal/web/...
 
   verify-macos:
     strategy:
@@ -119,7 +120,7 @@ jobs:
         run: |
           set -euo pipefail
           go vet ./cmd/desk ./internal/credential ./internal/desktop
-          go test -race -count=1 ./cmd/desk ./internal/contract ./internal/credential ./internal/desktop ./internal/web
+          go test -race -count=1 ./cmd/desk ./internal/contract ./internal/credential ./internal/desktop ./internal/web/...
 
   build-and-deploy:
     needs: [verify, verify-windows, verify-macos]

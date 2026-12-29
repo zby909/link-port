@@ -10,6 +10,56 @@ import (
 	"linkport/internal/tunnel"
 )
 
+type pendingClaim struct {
+	requestID       string
+	authGen         uint64
+	deviceID        string
+	svcGen          uint64
+	port            int
+	controlRevision uint64
+	createdAt       time.Time
+}
+
+func (a *App) claimCurrentLocked(id string, p pendingClaim, now time.Time) bool {
+	// Include time spent asleep, and discard on a backwards clock jump.
+	age := now.Round(0).Sub(p.createdAt)
+	return age >= 0 && age < contract.LeaseLifetime*time.Second &&
+		a.hasDevice && p.deviceID != "" && p.deviceID == a.device.DeviceID &&
+		p.authGen == a.authGen && p.svcGen == a.svcGen[id]
+}
+
+func (a *App) expireClaimsLocked(now time.Time) {
+	for id, p := range a.pendingClaims {
+		if !a.claimCurrentLocked(id, p, now) {
+			delete(a.pendingClaims, id)
+		}
+	}
+}
+
+// A second click after a lost response retries the same operation. Other
+// manual starts still supersede the older supervisor generation.
+func (a *App) beginClaimLocked(in contract.Input, manual bool, now time.Time) pendingClaim {
+	// Register the request before sending it. Stop/delete and configuration
+	// changes can then invalidate it even while the HTTP call is in flight.
+	p, ok := a.pendingClaims[in.ID]
+	if ok && a.claimCurrentLocked(in.ID, p, now) && p.port == in.Port && p.controlRevision == in.ControlRevision {
+		return p
+	}
+	delete(a.pendingClaims, in.ID)
+	if manual {
+		a.svcGen[in.ID]++
+	}
+	p = pendingClaim{
+		requestID: randHex(12), authGen: a.authGen, deviceID: a.device.DeviceID,
+		svcGen: a.svcGen[in.ID], port: in.Port, controlRevision: in.ControlRevision,
+		createdAt: now.Round(0),
+	}
+	if a.claimCurrentLocked(in.ID, p, now) {
+		a.pendingClaims[in.ID] = p
+	}
+	return p
+}
+
 // startPublish starts publishing a local loopback service (non-blocking: releases
 // mutex during network and FRP operations, verifies generation before commit).
 func (a *App) startPublish(ctx context.Context, in contract.Input, userInitiated bool) ([]byte, int) {
@@ -17,6 +67,9 @@ func (a *App) startPublish(ctx context.Context, in contract.Input, userInitiated
 }
 
 func (a *App) startPublishWithGen(ctx context.Context, in contract.Input, userInitiated bool, expectAuthGen *uint64, expectSvcGen *uint64) ([]byte, int) {
+	if ctx.Err() != nil {
+		return rejected("启动已取消")
+	}
 	if in.ID == "" || in.Port < 1 || in.Port > 65535 {
 		return rejected("请指定有效的本机服务与端口（仅支持 127.0.0.1）")
 	}
@@ -47,7 +100,6 @@ func (a *App) startPublishWithGen(ctx context.Context, in contract.Input, userIn
 	}
 	if userInitiated {
 		a.paused = false
-		a.svcGen[in.ID]++
 		// Do NOT clear suppressedPub here: a manual start with AutoStart=false (or
 		// a failed start) must bypass suppression for this call only without
 		// reactivating a stale ApprovedPub left behind by a prior save failure.
@@ -65,6 +117,8 @@ func (a *App) startPublishWithGen(ctx context.Context, in contract.Input, userIn
 			return rejected("服务已移出当前账号自动挂机清单")
 		}
 	}
+	claim := a.beginClaimLocked(in, userInitiated, time.Now())
+	a.forgetProbeLocked(in.ID)
 	startPauseGen := a.pauseGen
 	startSvcGen := a.svcGen[in.ID]
 	startAppGen := a.pubApproveGen[in.ID]
@@ -74,17 +128,38 @@ func (a *App) startPublishWithGen(ctx context.Context, in contract.Input, userIn
 	}
 	a.jobSeq++
 	jobGen := a.jobSeq
+	// The HTTP handler may return while FRP and its heartbeat are still live.
+	ctx, cancel := context.WithCancel(context.Background())
+	a.startingPubCancels[in.ID] = cancel
 	a.startingPubPorts[in.ID] = in.Port
 	a.pubNotes[in.ID] = runtimeNote{Phase: "正在申请隧道授权", RetryCount: prevRetry}
 	a.mu.Unlock()
 
+	keepClaim := false
 	defer func() {
 		a.mu.Lock()
+		// Pause cancels the HTTP read, not the remote transaction. Keep only
+		// ambiguous attempts that still belong to this exact device and job.
+		retryAfterResume := false
+		if a.pendingClaims[in.ID] == claim {
+			if !keepClaim || a.shuttingDown || !a.claimCurrentLocked(in.ID, claim, time.Now()) {
+				delete(a.pendingClaims, in.ID)
+			} else {
+				retryAfterResume = !a.paused && a.pauseGen != startPauseGen
+			}
+		}
+		if _, starting := a.startingPubCancels[in.ID]; starting {
+			cancel()
+			delete(a.startingPubCancels, in.ID)
+		}
 		delete(a.startingPubPorts, in.ID)
 		a.mu.Unlock()
+		if retryAfterResume {
+			a.TriggerReconcile()
+		}
 	}()
 
-	reqID := randHex(12)
+	reqID := claim.requestID
 	claimIn := contract.Input{
 		ID:              in.ID,
 		Port:            in.Port,
@@ -131,9 +206,10 @@ func (a *App) startPublishWithGen(ctx context.Context, in contract.Input, userIn
 		}
 	}
 	if code != 200 {
+		keepClaim = code >= 500 || code == http.StatusRequestTimeout
 		ae := parseAPIError(data)
 		a.mu.Lock()
-		if a.authGen == authGen {
+		if a.authGen == authGen && a.pauseGen == startPauseGen && a.svcGen[in.ID] == startSvcGen && ctx.Err() == nil {
 			note := runtimeNote{Phase: "启动失败", Error: ae.Error, Code: ae.Code, RetryCount: prevRetry}
 			if ae.Code == contract.CodeAdminStopped || ae.Code == contract.CodeUserStopped || ae.Code == contract.CodePortNotAllowed {
 				note.Blocked = true
@@ -160,13 +236,12 @@ func (a *App) startPublishWithGen(ctx context.Context, in contract.Input, userIn
 		return rejected("会话或状态已变化，启动已取消")
 	}
 	oldJob := a.pubs[in.ID]
-	delete(a.pubs, in.ID)
+	a.removePublisherLocked(in.ID)
 	a.mu.Unlock()
 	if oldJob != nil {
 		a.stopPubJob(oldJob, client, false)
 	}
 
-	hbCtx, hbCancel := context.WithCancel(context.Background())
 	job := &pubJob{
 		service:   g.Service,
 		gen:       jobGen,
@@ -175,10 +250,11 @@ func (a *App) startPublishWithGen(ctx context.Context, in contract.Input, userIn
 		lease:     g.Lease,
 		requestID: reqID,
 		startedAt: time.Now(),
-		cancel:    hbCancel,
+		cancel:    cancel,
 	}
 
 	h, err := tunnel.StartPublisher(tunnel.PublishOptions{
+		Context:      ctx,
 		PortalURL:    a.portal,
 		ServiceID:    g.Service.ID,
 		FRPUser:      g.FRPUser,
@@ -195,10 +271,9 @@ func (a *App) startPublishWithGen(ctx context.Context, in contract.Input, userIn
 		},
 	})
 	if err != nil {
-		hbCancel()
 		a.releaseLeaseAsync(client, g.Service.ID, g.Lease)
 		a.mu.Lock()
-		if a.authGen == authGen {
+		if a.authGen == authGen && a.pauseGen == startPauseGen && a.svcGen[in.ID] == startSvcGen {
 			a.pubNotes[in.ID] = runtimeNote{Phase: "连接失败", Error: err.Error(), RetryCount: prevRetry}
 		}
 		a.mu.Unlock()
@@ -210,15 +285,19 @@ func (a *App) startPublishWithGen(ctx context.Context, in contract.Input, userIn
 	var saveApproval *ApprovedPub
 	a.mu.Lock()
 	job.handle = h
-	if a.shuttingDown || a.paused || a.authGen != authGen || a.pauseGen != startPauseGen || a.svcGen[in.ID] != startSvcGen || (!userInitiated && !a.isApprovedPubLocked(in.ID, in.Port)) {
+	if ctx.Err() != nil || !h.Status().Running || a.shuttingDown || a.paused || a.authGen != authGen || a.pauseGen != startPauseGen || a.svcGen[in.ID] != startSvcGen || (!userInitiated && !a.isApprovedPubLocked(in.ID, in.Port)) {
 		a.mu.Unlock()
 		a.stopPubJob(job, client, true)
 		return rejected("会话或状态已变化，启动已取消")
 	}
+	delete(a.startingPubCancels, in.ID) // job now owns cancel
+	a.forgetProbeLocked(in.ID)
+	delete(a.probes.blocked, in.ID)
 	a.pubs[in.ID] = job
+	a.wakeProbesLocked()
 	delete(a.pubNotes, in.ID)
-	if userInitiated && a.user != "" {
-		wantAuto := a.hasDevice
+	if userInitiated && a.user != "" && a.hasDevice {
+		wantAuto := a.isApprovedPubLocked(in.ID, in.Port)
 		if in.AutoStart != nil {
 			wantAuto = *in.AutoStart
 		}
@@ -240,7 +319,7 @@ func (a *App) startPublishWithGen(ctx context.Context, in contract.Input, userIn
 	}
 	if !a.wgWaiting {
 		a.wg.Add(1)
-		go a.keepPubAlive(hbCtx, job)
+		go a.keepPubAlive(ctx, job)
 	}
 	a.mu.Unlock()
 
@@ -289,16 +368,14 @@ func (a *App) startPublishWithGen(ctx context.Context, in contract.Input, userIn
 }
 
 func (a *App) onPubFinished(job *pubJob, client *http.Client) {
-	if job.cancel != nil {
-		job.cancel()
-	}
-
+	// Until commit the starter owns cancellation. Cancelling its context
+	// here would mask a real FRP registration failure as context.Canceled.
 	shouldReconcile := false
 	var bgCtx context.Context
 	a.mu.Lock()
 	isCurrent := a.pubs[job.service.ID] == job
 	if isCurrent {
-		delete(a.pubs, job.service.ID)
+		a.removePublisherLocked(job.service.ID)
 		var st tunnel.Status
 		if job.handle != nil {
 			st = job.handle.Status()
@@ -350,105 +427,84 @@ func (a *App) keepPubAlive(ctx context.Context, job *pubJob) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if job.handle.Done() {
-				return
-			}
-			a.mu.Lock()
-			cs := a.captureClientLocked(false)
-			client, curGen := cs.client, cs.authGen
-			hasDev := a.hasDevice
-			a.mu.Unlock()
-			if curGen != job.authGen || client == nil {
-				a.stopPubJob(job, client, false)
-				return
-			}
-
-			hbCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-			body, code := a.postWithClient(hbCtx, client, "heartbeat", contract.Input{ID: job.service.ID, Lease: job.lease})
-			cancel()
-
-			if code == 401 {
-				ae := parseAPIError(body)
-				if isTerminalAuthCode(ae.Code) {
-					a.revokeLocalAuthGen(job.authGen, ae.Code, ae.Error)
-					return
-				}
-				if ae.Code == "" || ae.Code == contract.CodeSessionExpired {
-					if rotated, canceled := a.waitAndCheckRotatedClient(ctx, curGen, client, cs.usedInteractive, cs.cookieGen); canceled {
-						return
-					} else if rotated != nil {
-						client = rotated
-						hbCtxRot, cancelRot := context.WithTimeout(ctx, 8*time.Second)
-						body, code = a.postWithClient(hbCtxRot, client, "heartbeat", contract.Input{ID: job.service.ID, Lease: job.lease})
-						cancelRot()
-						ae = parseAPIError(body)
-						if code == 401 && isTerminalAuthCode(ae.Code) {
-							a.revokeLocalAuthGen(job.authGen, ae.Code, ae.Error)
-							return
-						}
-					}
-				}
-				if code == 401 && hasDev && (ae.Code == "" || ae.Code == contract.CodeSessionExpired) {
-					if err := a.EnsureAuthenticated(ctx); err == nil {
-						a.mu.Lock()
-						client, curGen = a.activeClientLocked(false)
-						a.mu.Unlock()
-						if curGen != job.authGen || client == nil {
-							a.stopPubJob(job, nil, false)
-							return
-						}
-						hbCtx2, cancel2 := context.WithTimeout(ctx, 8*time.Second)
-						body, code = a.postWithClient(hbCtx2, client, "heartbeat", contract.Input{ID: job.service.ID, Lease: job.lease})
-						cancel2()
-					}
-				}
-			}
-
-			if code == 401 || code == 403 || code == 404 || code == 410 {
-				ae := parseAPIError(body)
-				removeApproved := false
-				a.mu.Lock()
-				stillOwner := a.authGen == job.authGen && (a.pubs[job.service.ID] == job || a.pubs[job.service.ID] == nil)
-				if a.pubs[job.service.ID] == job {
-					delete(a.pubs, job.service.ID)
-				}
-				if stillOwner {
-					switch ae.Code {
-					case contract.CodeAdminStopped, contract.CodeUserStopped:
-						a.pubNotes[job.service.ID] = runtimeNote{Phase: "已暂停", Error: ae.Error, Code: ae.Code, Blocked: true}
-						a.logger.Logf("服务 %s 已被停止（%s），暂停自动重连", job.service.Alias, ae.Code)
-					case contract.CodeServiceDeleted:
-						delete(a.pubNotes, job.service.ID)
-						removeApproved = true
-					default:
-						a.pubNotes[job.service.ID] = runtimeNote{Phase: "租约已失效，准备恢复", Error: ae.Error, Code: ae.Code}
-					}
-				}
-				a.mu.Unlock()
-				if removeApproved {
-					if err := a.updateConfig(func(cfg *Config) (bool, error) {
-						a.mu.Lock()
-						sameGen := a.authGen == job.authGen
-						a.mu.Unlock()
-						if !sameGen {
-							return false, nil
-						}
-						if _, ok := cfg.ApprovedPubs[job.service.ID]; !ok {
-							return false, nil
-						}
-						delete(cfg.ApprovedPubs, job.service.ID)
-						return true, nil
-					}); err != nil {
-						a.logger.Logf("警告：移除已删除服务 %s 的自启记录失败：%v", job.service.Alias, err)
-					}
-				}
-				a.stopPubJob(job, client, false)
-				a.notifySummary()
-				if stillOwner && (ae.Code == contract.CodeLeaseExpired || ae.Code == contract.CodeSessionExpired || ae.Code == "") {
-					a.TriggerReconcile()
-				}
+			if job.handle.Done() || a.checkPublisherHeartbeat(ctx, job, false) {
 				return
 			}
 		}
 	}
+}
+
+func (a *App) checkPublisherHeartbeat(ctx context.Context, job *pubJob, verify bool) bool {
+	if !job.heartbeat.enter(ctx) {
+		return false
+	}
+	defer job.heartbeat.leave()
+	id := job.service.ID
+	a.mu.Lock()
+	current := a.authGen == job.authGen && a.pubs[id] == job
+	a.mu.Unlock()
+	if !current {
+		return true
+	}
+	in := contract.Input{ID: id, Lease: job.lease}
+	body, code := a.jobHeartbeat(ctx, job.authGen, "heartbeat", in)
+	offline, stale := a.observePublisher(job, body, code, time.Now())
+	if verify && offline && !stale && ctx.Err() == nil {
+		body, code = a.jobHeartbeat(ctx, job.authGen, "heartbeat", in)
+		_, stale = a.observePublisher(job, body, code, time.Now())
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	if stale {
+		a.mu.Lock()
+		if a.authGen != job.authGen || a.pubs[id] != job {
+			a.mu.Unlock()
+			return true
+		}
+		a.removePublisherLocked(id)
+		client, _ := a.activeClientLocked(false)
+		a.mu.Unlock()
+		a.stopPubJob(job, nil, false)
+		a.logger.Logf("服务 %s 连续两次心跳确认离线，释放旧租约并重新协调", job.service.Alias)
+		// A periodic heartbeat uses the job's own context, which stopPubJob
+		// just cancelled. Wake checks still share their original batch budget.
+		if !verify {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 3500*time.Millisecond)
+			defer cancel()
+		}
+		a.postWithClient(ctx, client, "release", in)
+		a.notifySummary()
+		if !verify {
+			a.TriggerReconcile()
+		}
+		return true
+	}
+	if !heartbeatRejected(code) {
+		return false
+	}
+	ae := parseAPIError(body)
+	a.mu.Lock()
+	if a.authGen != job.authGen || a.pubs[id] != job {
+		a.mu.Unlock()
+		return true
+	}
+	a.removePublisherLocked(id)
+	switch ae.Code {
+	case contract.CodeAdminStopped, contract.CodeUserStopped:
+		a.pubNotes[id] = runtimeNote{Phase: "已暂停", Error: ae.Error, Code: ae.Code, Blocked: true}
+	case contract.CodeServiceDeleted:
+		// Only a complete state snapshot may delete the saved approval.
+		delete(a.pubNotes, id)
+	default:
+		a.pubNotes[id] = runtimeNote{Phase: "租约已失效，准备恢复", Error: ae.Error, Code: ae.Code}
+	}
+	a.mu.Unlock()
+	a.stopPubJob(job, nil, false)
+	a.notifySummary()
+	if !verify || ae.Code == contract.CodeServiceDeleted {
+		a.TriggerReconcile()
+	}
+	return true
 }

@@ -71,24 +71,25 @@ type ssoTicket struct {
 }
 
 type lease struct {
-	ID         string
-	Owner      string
-	Token      string
-	Session    string
-	DeviceID   string
-	AuthEpoch  uint64
-	RequestID  string
-	FRPUser    string
-	FRPToken   string
-	ProxyName  string
-	Domain     string
-	SecretKey  string
-	AllowUsers []string
-	ConnGen    uint64
-	ActiveConn string
-	Until      int64
-	Updated    int64
-	Online     bool
+	ID                 string
+	Owner              string
+	Token              string
+	Session            string
+	DeviceID           string
+	AuthEpoch          uint64
+	RequestID          string
+	FRPUser            string
+	FRPToken           string
+	ProxyName          string
+	Domain             string
+	SecretKey          string
+	AllowUsers         []string
+	ConnGen            uint64
+	ActiveConn         string
+	SupportsProxyError bool // HTTP only, negotiated on each FRP connection
+	Until              int64
+	Updated            int64
+	Online             bool
 }
 
 type visitorGrant struct {
@@ -381,6 +382,12 @@ func (s *Server) domainFor(handle, alias string) string {
 }
 
 func (s *Server) serviceViewLocked(v contract.Service, now int64) contract.Service {
+	return s.serviceViewForLocked(v, now, "", false)
+}
+
+// Device identity is derived only from a live lease, never from a stored service.
+func (s *Server) serviceViewForLocked(v contract.Service, now int64, viewer string, admin bool) contract.Service {
+	v.PublisherDeviceID, v.PublisherDeviceName = "", ""
 	a := s.db.Accounts[v.Owner]
 	v.OwnerHandle = a.Profile.Handle
 	v.Protocol = v.EffectiveProtocol()
@@ -394,6 +401,10 @@ func (s *Server) serviceViewLocked(v contract.Service, now int64) contract.Servi
 		v.Active = true
 		v.Online = current.Online
 		v.Updated = current.Updated
+		if (admin || viewer == v.Owner) && current.Owner == v.Owner && current.DeviceID != "" {
+			v.PublisherDeviceID = current.DeviceID
+			v.PublisherDeviceName = s.db.Devices[current.DeviceID].Name
+		}
 	}
 	return v
 }

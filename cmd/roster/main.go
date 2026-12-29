@@ -105,6 +105,23 @@ func fetch() contract.Status {
 	ensure(state.Me.Name == "admin", "not an administrator")
 	return state
 }
+
+// Keep device identities and other live state out of backups and requests
+// to older portals, including when restoring an existing archive.
+func stripServiceRuntime(services []contract.Service) {
+	for i := range services {
+		v := &services[i]
+		v.Active = false
+		v.Online = false
+		v.Updated = 0
+		v.Domain = ""
+		v.URL = ""
+		v.OwnerHandle = ""
+		v.PublisherDeviceID = ""
+		v.PublisherDeviceName = ""
+	}
+}
+
 func main() {
 	var keyFile, archive, codes string
 	flag.StringVar(&keyFile, "key-file", "", "administrator key file")
@@ -124,6 +141,7 @@ func main() {
 	switch flag.Arg(0) {
 	case "save":
 		s.Devices = nil
+		stripServiceRuntime(s.Services)
 		for _, m := range s.Members {
 			ensure(m.Expires == 0, "pending/unactivated member "+m.Name+" must activate or be revoked before backup")
 		}
@@ -150,15 +168,7 @@ func main() {
 			input.Invitations[m.Name] = digest([]byte(code))
 			fmt.Fprintf(&private, "成员邮箱  %s\n一次性邀请码\n%s\n\n", m.Name, code)
 		}
-		for i := range input.Services {
-			v := &input.Services[i]
-			v.Active = false
-			v.Online = false
-			v.Updated = 0
-			v.Domain = ""
-			v.URL = ""
-			v.OwnerHandle = ""
-		}
+		stripServiceRuntime(input.Services)
 		putNew(codes, []byte(private.String()))
 		var totals struct{ Members, Services int }
 		post("restore", input, &totals)

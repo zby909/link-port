@@ -138,8 +138,8 @@ func TestDesktopLogoutRotatesDeskTokenAndCapsSessions(t *testing.T) {
 	if post(tab1, "local").Code != 403 {
 		t.Fatal("old tab1 token should be revoked after logout")
 	}
-	if post(tab2, "local").Code != 403 {
-		t.Fatal("other tab2 token should be revoked after logout")
+	if expired := post(tab2, "local"); expired.Code != 403 || parseAPIError(expired.Body.Bytes()).Code != contract.CodeDeskSessionExpired || !strings.HasPrefix(expired.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("other tab should get structured session expiry: %d %s", expired.Code, expired.Body)
 	}
 	if post(out.Token, "local").Code != 200 {
 		t.Fatal("rotated tab1 token must remain valid so user can log back in")
@@ -452,7 +452,7 @@ func TestLoginCredStoreSaveFailureFallbackSession(t *testing.T) {
 
 	// Subcase A: fallback login succeeds, does NOT resend invite code, and survives device revocation.
 	rem := true
-	_, code := app.handleLogin(context.Background(), contract.Input{
+	loginData, code := app.handleLogin(context.Background(), contract.Input{
 		Name:           "alice@co.test",
 		Password:       "alice-pass-123456",
 		Code:           "once-invite-code",
@@ -461,6 +461,7 @@ func TestLoginCredStoreSaveFailureFallbackSession(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("expected 200 with independent temp session, got %d", code)
 	}
+	assertBindingWarning(t, loginData, app.buildLocalSnapshot(), "加密凭据")
 	select {
 	case id := <-revokedDev:
 		if id != "dev-fail-save" {
@@ -619,14 +620,14 @@ func TestDisconnectSuppressesAutoRestoreAndAutostartNoRace(t *testing.T) {
 	}
 
 	// Auto-restore must stay suppressed even though stale ApprovedVisitors remains in memory.
-	_, autoCode := app.startVisitorWithGen(context.Background(), contract.Input{ID: svcID, BindPort: 13555, Auto: true}, false, nil, nil)
+	_, autoCode := app.startVisitor(context.Background(), contract.Input{ID: svcID, BindPort: 13555, Auto: true}, false)
 	if autoCode == 200 || connectCalls.Load() != 0 {
 		t.Fatalf("suppressed visitor was auto-restored: code=%d connectCalls=%d", autoCode, connectCalls.Load())
 	}
 
 	// Concurrent /api/autostart (visitor) vs bindPort mutation under a.mu (verified under -race in CI).
 	app.cfgPath = filepath.Join(dataDir, "config.json")
-	vj := &visJob{service: contract.Service{ID: svcID, Alias: "db"}, bindPort: 13555}
+	vj := &visJob{service: contract.Service{ID: svcID, Alias: "db", Owner: "alice@co.test", Port: 5432, Protocol: contract.ProtocolTCP}, bindPort: 13555}
 	app.mu.Lock()
 	app.visitors[svcID] = vj
 	app.mu.Unlock()
@@ -707,7 +708,7 @@ func TestSessionRecoveredVisitorHeartbeatWaitsForPasswordRotation(t *testing.T) 
 				}()
 				<-pwdStarted
 			})
-			_, _ = w.Write([]byte(`{"instanceId":"inst-1","services":[{"id":"` + svcID + `","alias":"db","protocol":"tcp","online":true}]}`))
+			_, _ = w.Write([]byte(`{"instanceId":"inst-1","me":{"name":"alice@co.test"},"services":[{"id":"` + svcID + `","owner":"alice@co.test","port":5432,"alias":"db","protocol":"tcp","active":true,"online":true}]}`))
 		case "/api/password":
 			mu.Lock()
 			activeCookie = "dev-rotated"
@@ -851,7 +852,7 @@ func TestAutostartInterleavedWithDisconnectAndManualNoAutoKeepsSuppression(t *te
 	app.user = "alice@co.test"
 	app.hasDevice = true
 	app.hasDeviceSess = true
-	app.visitors[svcID] = &visJob{service: contract.Service{ID: svcID, Alias: "db"}, bindPort: 14555, authGen: app.authGen}
+	app.visitors[svcID] = &visJob{service: contract.Service{ID: svcID, Alias: "db", Owner: "alice@co.test", Port: 5432, Protocol: contract.ProtocolTCP}, bindPort: 14555, authGen: app.authGen}
 	app.cfg.ApprovedVisitors[svcID] = ApprovedVisitor{ServiceID: svcID, Portal: app.portal, Account: "alice@co.test", BindPort: 14555}
 	app.mu.Unlock()
 
@@ -904,7 +905,7 @@ func TestAutostartInterleavedWithDisconnectAndManualNoAutoKeepsSuppression(t *te
 
 	// 2. Manual temporary connect with AutoStart=false (even when failing) MUST NOT clear suppressedVis.
 	off := false
-	_, _ = app.startVisitorWithGen(context.Background(), contract.Input{ID: svcID, BindPort: 0, AutoStart: &off}, true, nil, nil)
+	_, _ = app.startVisitor(context.Background(), contract.Input{ID: svcID, BindPort: 0, AutoStart: &off}, true)
 	app.mu.Lock()
 	stillSuppressedAfterManual := app.suppressedVis[svcID]
 	app.mu.Unlock()
@@ -982,7 +983,7 @@ func TestDisconnectApprovalDeletionNotSkippedByFailedTempConnect(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	off := false
-	_, _ = app.startVisitorWithGen(context.Background(), contract.Input{ID: svcID, BindPort: 0, AutoStart: &off}, true, nil, nil)
+	_, _ = app.startVisitor(context.Background(), contract.Input{ID: svcID, BindPort: 0, AutoStart: &off}, true)
 	app.cfgMu.Unlock()
 	<-discDone
 
@@ -1038,7 +1039,7 @@ func TestAutostartDisableInterleavedWithApprovalSave(t *testing.T) {
 	app.hasDevice = true
 	app.hasDeviceSess = true
 	app.pubs[svcID] = &pubJob{service: contract.Service{ID: svcID, Alias: "web", Port: 3000}, authGen: app.authGen}
-	app.visitors[svcID] = &visJob{service: contract.Service{ID: svcID, Alias: "db"}, bindPort: 14777, authGen: app.authGen}
+	app.visitors[svcID] = &visJob{service: contract.Service{ID: svcID, Alias: "db", Owner: "alice@co.test", Port: 5432, Protocol: contract.ProtocolTCP}, bindPort: 14777, authGen: app.authGen}
 	app.mu.Unlock()
 
 	tok := exchangeTicket(t, app)
@@ -1455,6 +1456,11 @@ func TestSelfRevokeClearDoesNotHoldAppLockAndRetries(t *testing.T) {
 	}
 }
 
+// Simulate a temporary OS backend failure with a misleading no-op Clear.
+type unsupportedStore struct{ memCredStore }
+
+func (*unsupportedStore) Supported() bool { return false }
+
 func TestLogoutPendingClearSurvivesRestart(t *testing.T) {
 	origDelays := credClearRetryDelays
 	credClearRetryDelays = []time.Duration{20 * time.Millisecond}
@@ -1498,6 +1504,24 @@ func TestLogoutPendingClearSurvivesRestart(t *testing.T) {
 	cancel1()
 	app1.Shutdown()
 
+	marker := filepath.Join(dataDir, "cred-state.json")
+	before, err := os.ReadFile(marker)
+	if err != nil || !bytes.Contains(before, []byte("dev-persist-clear")) {
+		t.Fatalf("missing persisted block: %v", err)
+	}
+	unavailable := NewApp(Options{PortalURL: "https://portal.example.test", DataDir: dataDir, CredStore: &unsupportedStore{}})
+	unavailable.Start(context.Background())
+	if err := unavailable.clearCredStoreForGen(0, ""); !errors.Is(err, credential.ErrBackendUnavailable) {
+		t.Fatalf("no-op Clear must not confirm persistent deletion: %v", err)
+	}
+	unavailable.Shutdown()
+	if unavailable.hasDevice || !unavailable.credClearPending || unavailable.credClearStatus != "failed" {
+		t.Fatal("unsupported store did not fail closed")
+	}
+	if after, err := os.ReadFile(marker); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("unsupported restart changed pending marker: %v", err)
+	}
+
 	// Simulate Keychain unlocked on restart while old credential is STILL in store.
 	store.mu.Lock()
 	store.clearFails = 0
@@ -1523,6 +1547,9 @@ func TestLogoutPendingClearSurvivesRestart(t *testing.T) {
 			pending := app2.credClearPending
 			app2.mu.Unlock()
 			if !pending {
+				if _, err := os.Stat(marker); !os.IsNotExist(err) {
+					t.Fatalf("marker not removed after real clear: %v", err)
+				}
 				return
 			}
 		}

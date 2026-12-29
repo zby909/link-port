@@ -22,11 +22,15 @@ import (
 	cliplugin "github.com/fatedier/frp/pkg/plugin/client"
 	netpkg "github.com/fatedier/frp/pkg/util/net"
 	fmux "github.com/fatedier/yamux"
+
+	"linkport/internal/contract"
 )
 
 const (
 	httpGzipPluginName       = "linkport_http_gzip"
 	internalCompressedHeader = "X-LinkPort-Compressed"
+	proxyErrorHeader         = "X-LinkPort-Proxy-Error"
+	proxyErrorCapability     = "lp_proxy_err"
 	minGzipBytes             = 1024
 	httpPublisherPoolCount   = 6
 	clientMuxWriteTimeout    = 30 * time.Second
@@ -182,10 +186,22 @@ func newHTTPGzipPlugin(_ cliplugin.PluginContext, options v1.ClientPluginOptions
 				}
 			}
 		},
+		ModifyResponse: func(res *http.Response) error {
+			// This path also covers non-GET requests and upgrade responses,
+			// which bypass the gzip writer.
+			stripInternalHeaders(res)
+			return nil
+		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
 				return
 			}
+			// A synthetic fallback never needs compression. Bypass the writer
+			// that strips application markers; old Portals still get plain text.
+			if gw, ok := w.(*gzipResponseWriter); ok {
+				w = gw.ResponseWriter
+			}
+			w.Header().Set(proxyErrorHeader, contract.CodeTargetUnreachable)
 			http.Error(w, "本机服务暂时不可达，请确认目标端口已启动", http.StatusBadGateway)
 		},
 	}
@@ -227,10 +243,51 @@ func (p *httpGzipPlugin) Close() error {
 	return err
 }
 
+// ReverseProxy forwards 1xx headers before ModifyResponse runs. Preserve
+// ResponseController access to the underlying flusher and WebSocket hijacker.
+type interimHeaderFilter struct{ http.ResponseWriter }
+
+func (w interimHeaderFilter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w interimHeaderFilter) WriteHeader(code int) {
+	if code < 200 {
+		deleteInternalHeaders(w.Header())
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func deleteInternalHeaders(h http.Header) {
+	h.Del(proxyErrorHeader)
+	h.Del(internalCompressedHeader)
+}
+
+// A chunked body can populate Trailer only when it reaches EOF. Remove both
+// internal fields before ReverseProxy copies either the headers or trailers.
+func stripInternalHeaders(res *http.Response) {
+	deleteInternalHeaders(res.Header)
+	deleteInternalHeaders(res.Trailer)
+	if res.StatusCode != http.StatusSwitchingProtocols && res.Body != nil && (len(res.TransferEncoding) > 0 || res.Trailer != nil) {
+		res.Body = &filteredTrailers{ReadCloser: res.Body, res: res}
+	}
+}
+
+type filteredTrailers struct {
+	io.ReadCloser
+	res *http.Response
+}
+
+func (b *filteredTrailers) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		deleteInternalHeaders(b.res.Trailer)
+	}
+	return n, err
+}
+
 func wrapGzipHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || IsWebSocketUpgrade(r) {
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(interimHeaderFilter{w}, r)
 			return
 		}
 		gw := &gzipResponseWriter{
@@ -257,14 +314,14 @@ func (w *gzipResponseWriter) WriteHeader(code int) {
 	if w.wroteHeader {
 		return
 	}
+	// Strip both internal fields from all application responses, including 1xx.
+	h := w.Header()
+	deleteInternalHeaders(h)
 	if code >= 100 && code <= 199 {
 		w.ResponseWriter.WriteHeader(code)
 		return
 	}
 	w.wroteHeader = true
-	h := w.Header()
-	// Strip any upstream-spoofed internal compression marker.
-	h.Del(internalCompressedHeader)
 	if code == http.StatusOK && isCompressibleResponseMIME(h.Get("Content-Type")) {
 		appendVary(h, "Accept-Encoding")
 		if w.acceptsGzip && shouldGzipResponse(h) {

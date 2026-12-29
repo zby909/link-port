@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"html"
 	"io"
 	"net"
 	"net/http"
@@ -20,6 +19,7 @@ import (
 
 	"linkport/internal/contract"
 	"linkport/internal/tunnel"
+	"linkport/internal/web/notice"
 )
 
 const (
@@ -42,30 +42,13 @@ func hostWithoutPort(raw string) string {
 	return strings.ToLower(strings.Trim(raw, "[]"))
 }
 
-func safeNextPath(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") || strings.ContainsAny(raw, "\\\r\n\x00") {
-		return "/"
-	}
-	return raw
-}
+func safeNextPath(raw string) string { return notice.SafeNextPath(raw) }
 
-func isBrowserNavigation(r *http.Request) bool {
-	if r.Method != http.MethodGet {
-		return false
-	}
-	if tunnel.IsWebSocketUpgrade(r) {
-		return false
-	}
-	mode := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")))
-	if mode == "navigate" {
-		return true
-	}
-	if mode != "" && mode != "navigate" {
-		return false
-	}
-	accept := strings.ToLower(r.Header.Get("Accept"))
-	return strings.Contains(accept, "text/html") || accept == "" || accept == "*/*"
+func isBrowserNavigation(r *http.Request) bool { return notice.IsBrowserNavigation(r) }
+
+func (s *Server) gatewayError(w http.ResponseWriter, r *http.Request, status int, code, title, message string) {
+	p := notice.Problem{Status: status, Code: code, Title: title, Message: message}
+	p.Write(w, r, s.publicBase)
 }
 
 func (s *Server) resolveRequestHost(r *http.Request) (host string, fromRelay bool, ok bool) {
@@ -172,7 +155,11 @@ func (s *Server) Entries(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		effectiveHost, fromRelay, ok := s.resolveRequestHost(r)
 		if !ok {
-			http.Error(w, "forbidden", http.StatusForbidden)
+			s.gatewayError(w, r, http.StatusForbidden, "FORBIDDEN", "无法访问", "请求来源未通过验证。")
+			return
+		}
+		if r.URL.Path == notice.Stylesheet && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			notice.ServeCSS(w, r)
 			return
 		}
 
@@ -201,7 +188,7 @@ func (s *Server) Entries(next http.Handler) http.Handler {
 			shuttingDown := s.shuttingDown
 			s.mu.Unlock()
 			if shuttingDown || t == nil {
-				http.Error(w, "tunnel engine unavailable", http.StatusServiceUnavailable)
+				s.gatewayError(w, r, http.StatusServiceUnavailable, contract.CodeTargetOffline, "服务当前离线", "隧道服务尚未就绪，请稍后重试。")
 				return
 			}
 			t.ServeControl(w, r)
@@ -250,7 +237,7 @@ func (s *Server) serveAuthBridge(w http.ResponseWriter, r *http.Request) {
 	}
 	if !found {
 		s.mu.Unlock()
-		writeNoticePage(w, http.StatusNotFound, "服务不存在", "未找到该独立域名对应的隧道服务。", s.publicBase+"/")
+		s.gatewayError(w, r, http.StatusNotFound, contract.CodeServiceDeleted, "服务不存在", "未找到该独立域名对应的隧道服务。")
 		return
 	}
 	if !loggedIn {
@@ -260,9 +247,8 @@ func (s *Server) serveAuthBridge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.canAccessServiceLocked(sess.User, svc) {
-		user := sess.User
 		s.mu.Unlock()
-		writeNoticePage(w, http.StatusForbidden, "无权访问此服务", "当前账号（"+user+"）无权访问该隧道。请返回控制台切换为服务所属成员账号。", s.publicBase+"/")
+		s.gatewayError(w, r, http.StatusForbidden, "FORBIDDEN", "无权访问此服务", "当前账号无权访问该隧道，请切换到有权限的成员账号。")
 		return
 	}
 	if len(s.tickets) >= maxSSOTickets {
@@ -270,7 +256,14 @@ func (s *Server) serveAuthBridge(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(s.tickets) >= maxSSOTickets {
 		s.mu.Unlock()
-		writeNoticePage(w, http.StatusTooManyRequests, "登录繁忙", "当前授权票据过多，请稍后重试。", s.publicBase+"/")
+		// The verified service domain is enough to restart SSO. Do not echo
+		// the original next path or other query values in the error page.
+		p := notice.Problem{
+			Status: http.StatusTooManyRequests, Code: contract.CodeRateLimited,
+			Title: "登录繁忙", Message: "当前授权票据过多，请稍后重试。",
+			RetryPath: "/auth/bridge?host=" + url.QueryEscape(targetHost),
+		}
+		p.Write(w, r, s.publicBase)
 		return
 	}
 	rawTicket := random(24)
@@ -297,11 +290,11 @@ func (s *Server) serveSubdomain(w http.ResponseWriter, r *http.Request, domain s
 		w.Header().Set("Cache-Control", "private, no-store")
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", "POST")
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			s.gatewayError(w, r, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "请求方式不支持", "请从控制台退出登录。")
 			return
 		}
 		if ok, reason := validateSubdomainOrigin(r, publicOrigin); !ok {
-			http.Error(w, reason, http.StatusForbidden)
+			s.gatewayError(w, r, http.StatusForbidden, "FORBIDDEN", "请求来源被拒绝", reason)
 			return
 		}
 		var cancels []context.CancelFunc
@@ -344,7 +337,7 @@ func (s *Server) serveSubdomain(w http.ResponseWriter, r *http.Request, domain s
 		if len(s.appSessions) >= maxAppSessions {
 			s.mu.Unlock()
 			cancelAll(pruneCancels)
-			writeNoticePage(w, http.StatusTooManyRequests, "会话已满", "当前活跃应用会话过多，请稍后重试。", s.publicBase+"/")
+			s.gatewayError(w, r, http.StatusTooManyRequests, contract.CodeRateLimited, "会话已满", "当前活跃应用会话过多，请稍后重试。")
 			return
 		}
 		appToken := random(32)
@@ -446,8 +439,7 @@ func (s *Server) serveSubdomain(w http.ResponseWriter, r *http.Request, domain s
 	}
 
 	if !found {
-		w.Header().Set("Cache-Control", "private, no-store")
-		writeNoticePage(w, http.StatusNotFound, "域名未绑定服务", "该独立域名当前没有对应的 LinkPort 服务。", publicBase+"/")
+		s.gatewayError(w, r, http.StatusNotFound, contract.CodeServiceDeleted, "域名未绑定服务", "该独立域名当前没有对应的 LinkPort 服务。")
 		return
 	}
 
@@ -458,39 +450,28 @@ func (s *Server) serveSubdomain(w http.ResponseWriter, r *http.Request, domain s
 			http.Redirect(w, r, bridge, http.StatusFound)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = w.Write([]byte(`{"error":"访问会话已过期，请刷新页面重新登录 LinkPort","code":"SESSION_EXPIRED"}`))
+		s.gatewayError(w, r, http.StatusUnauthorized, contract.CodeSessionExpired, "访问会话已过期", "访问会话已过期，请刷新页面重新登录 LinkPort")
 		return
 	}
 
 	if ok, reason := validateSubdomainOrigin(r, publicOrigin); !ok {
-		w.Header().Set("Cache-Control", "private, no-store")
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = fmt.Fprintf(w, `{"error":%q}`, reason)
+		s.gatewayError(w, r, http.StatusForbidden, "FORBIDDEN", "请求来源被拒绝", reason)
 		return
 	}
 
 	if tooManyReqs {
-		w.Header().Set("Cache-Control", "private, no-store")
-		http.Error(w, "当前并发连接过多，请稍后重试", http.StatusTooManyRequests)
+		s.gatewayError(w, r, http.StatusTooManyRequests, contract.CodeRateLimited, "连接繁忙", "当前并发连接过多，请稍后重试。")
 		return
 	}
 
 	if !registered {
-		w.Header().Set("Cache-Control", "private, no-store")
-		if isBrowserNavigation(r) {
-			writeNoticePage(w, http.StatusServiceUnavailable, svc.Alias+" 当前离线", "请在提供服务的电脑运行 LinkPort 桌面端并开启该服务，然后刷新此页面。", publicBase+"/")
-			return
-		}
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte(`{"error":"目标服务当前离线","code":"TARGET_OFFLINE"}`))
+		s.gatewayError(w, r, http.StatusServiceUnavailable, contract.CodeTargetOffline, "服务当前离线", "请在提供服务的电脑上打开 LinkPort 并启动发布，然后重试。")
 		return
 	}
 
 	t.ServeVhost(w, r.WithContext(reqCtx), tunnel.VhostOptions{
+		PublicBase:      publicBase,
+		TrustProxyError: l.SupportsProxyError,
 		PublicScheme:    pubScheme,
 		Domain:          domain,
 		StripCookieName: appCookieName,
@@ -728,13 +709,4 @@ func fileSHA256Cached(fullPath string) (string, int64, error) {
 	assetDigestCache[fullPath] = cachedAssetDigest{size: size, modTime: modTime, sha256: sum}
 	assetDigestMu.Unlock()
 	return sum, size, nil
-}
-
-func writeNoticePage(w http.ResponseWriter, code int, title, body, backURL string) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.WriteHeader(code)
-	fmt.Fprintf(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>%s · LinkPort</title><style>body{font:15px/1.7 "PingFang SC","Microsoft YaHei",sans-serif;background:#f7f8f3;color:#172e27;margin:0;padding:12vh 20px}main{max-width:460px;margin:0 auto;background:#fff;border:1px solid #d8ded6;border-radius:16px;padding:32px}h1{margin:0 0 12px;font-size:22px;color:#104e42}p{margin:0 0 22px;color:#52665f}a{display:inline-block;background:#104e42;color:#fff;text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600}</style></head><body><main><h1>%s</h1><p>%s</p><a href="%s">前往 LinkPort 控制台</a></main></body></html>`,
-		html.EscapeString(title), html.EscapeString(title), html.EscapeString(body), html.EscapeString(backURL))
 }

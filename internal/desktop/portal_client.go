@@ -308,6 +308,7 @@ func (a *App) recoverOn401(ctx context.Context, cs clientSnap, ae apiError) (nex
 				return c, nil
 			}
 			a.hasInteractive = false
+			a.bindingWarning = ""
 			a.interactiveClient = newTrackingHTTPClient(&a.intCookieGen)
 			if a.hasDeviceSess {
 				c := a.deviceClient

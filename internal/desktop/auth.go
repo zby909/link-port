@@ -20,6 +20,29 @@ var (
 	credLoadRetryDelays  = []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second, 20 * time.Second}
 )
 
+// Called with credMu held for an unsupported store. A prior binding or marker
+// always requires cleanup, even if the unavailable backend reports no entry.
+func (a *App) cleanMemoryOnly(blockedDevID string) bool {
+	if blockedDevID != "" || credMarkerExists(a.credStatePath) {
+		return false
+	}
+	_, err := a.credStore.Load()
+	return errors.Is(err, credential.ErrNotFound)
+}
+
+// Never drop a pending intent from a different Portal while storage is down.
+func (a *App) clearCredentialOnce(blockedDevID string) (clearErr, markerErr error) {
+	if !a.credStore.Supported() {
+		if a.cleanMemoryOnly(blockedDevID) {
+			return nil, nil
+		}
+		clearErr = credential.ErrBackendUnavailable
+	} else if clearErr = a.credStore.Clear(); clearErr == nil {
+		return nil, saveCredBlockState(a.credStatePath, credBlockState{Version: 1})
+	}
+	return clearErr, mergeCredBlockState(a.credStatePath, a.portal, blockedDevID, true)
+}
+
 // clearCredStoreForGen clears persisted OS device credentials strictly outside
 // a.mu (serialized under a.credMu) only if auth/credential generation gen is
 // still current so an older logout/revoke can never wipe a newer login's token.
@@ -34,22 +57,8 @@ func (a *App) clearCredStoreForGen(gen uint64, blockedDevID string) error {
 		a.credMu.Unlock()
 		return nil
 	}
-	clearErr := a.credStore.Clear()
-	var persistMarkerErr error
-	if clearErr == nil {
-		if err := saveCredBlockState(a.credStatePath, credBlockState{Version: 1}); err != nil {
-			persistMarkerErr = err
-		}
-	} else {
-		if err := mergeCredBlockState(a.credStatePath, a.portal, blockedDevID, true); err != nil {
-			persistMarkerErr = err
-		}
-	}
-
-	retErr := clearErr
-	if retErr == nil && persistMarkerErr != nil {
-		retErr = persistMarkerErr
-	}
+	clearErr, persistMarkerErr := a.clearCredentialOnce(blockedDevID)
+	retErr := errors.Join(clearErr, persistMarkerErr)
 
 	shouldRetry := false
 	a.mu.Lock()
@@ -62,7 +71,7 @@ func (a *App) clearCredStoreForGen(gen uint64, blockedDevID string) error {
 			}
 		} else {
 			a.credClearPending = true
-			shouldRetry = !a.shuttingDown && a.bgCtx != nil
+			shouldRetry = !errors.Is(clearErr, credential.ErrBackendUnavailable) && !a.shuttingDown && a.bgCtx != nil
 			if shouldRetry {
 				a.credClearStatus = "retrying"
 			} else {
@@ -119,13 +128,7 @@ func (a *App) scheduleCredClearRetry(gen uint64, blockedDevID string) {
 				a.credMu.Unlock()
 				return
 			}
-			err := a.credStore.Clear()
-			var markerErr error
-			if err == nil {
-				markerErr = saveCredBlockState(a.credStatePath, credBlockState{Version: 1})
-			} else {
-				markerErr = mergeCredBlockState(a.credStatePath, a.portal, blockedDevID, true)
-			}
+			err, markerErr := a.clearCredentialOnce(blockedDevID)
 			done := false
 			a.mu.Lock()
 			if a.credGen == gen && err == nil && markerErr == nil {
@@ -146,6 +149,9 @@ func (a *App) scheduleCredClearRetry(gen uint64, blockedDevID string) {
 					a.notifySummary()
 				}
 				return
+			}
+			if errors.Is(err, credential.ErrBackendUnavailable) {
+				break
 			}
 			if err != nil {
 				a.logger.Logf("警告：后台重试清除本机设备凭据仍失败：%v（防恢复标记写入错误=%v）", err, markerErr)
@@ -204,7 +210,7 @@ func (a *App) retryCredLoadLoop(ctx context.Context) {
 			a.notifySummary()
 			return
 		}
-		blockForThisPortal := blockState.PortalOrigin == "" || strings.EqualFold(strings.TrimRight(blockState.PortalOrigin, "/"), portal)
+		blockForThisPortal := blockState.appliesTo(portal)
 		if blockState.PendingClear && blockForThisPortal {
 			a.mu.Lock()
 			if a.credGen == curCredGen {
@@ -315,6 +321,7 @@ func (a *App) revokeLocalAuthGen(gen uint64, code, errMsg string) bool {
 	a.deviceClient = newTrackingHTTPClient(&a.devCookieGen)
 	a.interactiveClient = newTrackingHTTPClient(&a.intCookieGen)
 	a.needsLogin = true
+	a.bindingWarning = ""
 	a.lastError = errMsg
 	clear(a.suppressedPub)
 	clear(a.suppressedVis)
@@ -365,6 +372,7 @@ func (a *App) revokeSelfDevice(preAuthGen uint64, targetID, persistErrMsg string
 	a.deviceClient = newTrackingHTTPClient(&a.devCookieGen)
 	a.interactiveClient = newTrackingHTTPClient(&a.intCookieGen)
 	a.needsLogin = true
+	a.bindingWarning = ""
 	if persistErrMsg != "" {
 		a.lastError = persistErrMsg
 	}
@@ -469,48 +477,84 @@ func (a *App) EnsureAuthenticated(ctx context.Context) error {
 	return err
 }
 
-// revokeRemoteDevice attempts to revoke devID on the portal, preferring the
-// valid deviceClient (which is always authorized to self-revoke and stays fresh
-// past 12h) and falling back to interactiveClient on 401.
-func (a *App) revokeRemoteDevice(ctx context.Context, devID string, devClient *http.Client, hadDevSess bool, intClient *http.Client, hadInt bool) {
+// Try the device session first, with the interactive session as fallback.
+func (a *App) revokeRemoteDevice(ctx context.Context, devID string, devClient *http.Client, hadDevSess bool, intClient *http.Client, hadInt bool) error {
 	if devID == "" {
-		return
+		return nil
 	}
-	lastCode := 0
-	if hadDevSess && devClient != nil {
-		rctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		_, code := a.postWithClient(rctx, devClient, "device/revoke", contract.Input{DeviceID: devID})
-		cancel()
-		if code == 200 || code == 404 {
-			return
+	failure := errors.New("当前没有可用的解绑会话")
+	for _, attempt := range []struct {
+		client *http.Client
+		active bool
+	}{{devClient, hadDevSess}, {intClient, hadInt}} {
+		if !attempt.active || attempt.client == nil {
+			continue
 		}
-		lastCode = code
-	}
-	if hadInt && intClient != nil {
 		rctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		_, code := a.postWithClient(rctx, intClient, "device/revoke", contract.Input{DeviceID: devID})
+		body, code := a.postWithClient(rctx, attempt.client, "device/revoke", contract.Input{DeviceID: devID})
 		cancel()
-		if code == 200 || code == 404 {
-			return
+		if parseAPIError(body).Code == contract.CodeStoppedNotPersisted {
+			// A second request can only see the in-memory removal (404),
+			// which does not confirm that the revocation survived a restart.
+			failure = errors.New("设备已切断，但服务端持久化未确认")
+			break
 		}
-		lastCode = code
+		if code == 200 || code == 404 {
+			return nil
+		}
+		failure = fmt.Errorf("HTTP %d", code)
 	}
-	a.logger.Logf("警告：远端设备 %s 解绑未确认（HTTP %d），如控制台仍可见请在「已绑定设备」中手动解绑", devID, lastCode)
+	a.logger.Logf("警告：远端设备 %s 解绑未确认（%v），请在「已绑定设备」中核实", devID, failure)
+	return failure
 }
 
-// Logout revokes the bound device (if any), clears DPAPI storage, stops all
-// tunnels, cancels only the active update task (not bgCtx), and invalidates all
-// local console sessions.
-func (a *App) Logout(ctx context.Context) {
-	_, _ = a.logoutWithCaller(ctx, "")
+type LogoutResult struct {
+	LocalClearErr   error
+	RemoteRevokeErr error
+}
+
+func (r LogoutResult) Warning() string {
+	var warnings []string
+	if r.LocalClearErr != nil {
+		warnings = append(warnings, "本机凭据清理未确认，请检查系统加密存储和数据目录后重试")
+	}
+	if r.RemoteRevokeErr != nil {
+		warnings = append(warnings, "远端设备解绑未确认（"+r.RemoteRevokeErr.Error()+"），请在控制台「已绑定设备」中核实并手动解绑")
+	}
+	if len(warnings) == 0 {
+		return ""
+	}
+	return "已退出登录，但" + strings.Join(warnings, "；")
+}
+
+func (a *App) persistLogoutIntent(gen uint64, deviceID string, hasDevice bool) error {
+	a.credMu.Lock()
+	defer a.credMu.Unlock()
+	a.mu.Lock()
+	current := a.credGen == gen
+	a.mu.Unlock()
+	if !current || (!hasDevice && a.cleanMemoryOnly(deviceID)) {
+		return nil
+	}
+	return mergeCredBlockState(a.credStatePath, a.portal, deviceID, true)
+}
+
+// Logout clears local authorization immediately and reports both cleanup outcomes.
+func (a *App) Logout(ctx context.Context) LogoutResult {
+	_, result := a.logoutWithCaller(ctx, "")
+	return result
 }
 
 // logoutWithCaller performs Logout and, when callerToken is non-empty (HTTP
 // /api/logout from an active tab), revokes all OTHER tab tokens while minting a
 // rotated deskToken for the caller so the user can immediately log back in.
-func (a *App) logoutWithCaller(ctx context.Context, callerToken string) (newToken string, clearErr error) {
+func (a *App) logoutWithCaller(ctx context.Context, callerToken string) (newToken string, result LogoutResult) {
 	now := time.Now().Unix()
 	a.mu.Lock()
+	if _, ok := a.deskSessions[callerToken]; callerToken != "" && !ok {
+		a.mu.Unlock()
+		return "", result
+	}
 	a.authGen++
 	a.credGen++
 	myCredGen := a.credGen
@@ -528,10 +572,14 @@ func (a *App) logoutWithCaller(ctx context.Context, callerToken string) (newToke
 	a.hasInteractive = false
 	a.credLoadPending = false
 	a.credLoadStatus = ""
-	a.credClearPending = false
-	a.credClearStatus = ""
+	a.credClearPending = hasDev || a.credClearPending
+	if a.credClearPending && a.credClearStatus == "" {
+		a.credClearStatus = "retrying"
+	}
 	a.device = credential.ProtectedDevice{}
+	a.deviceSessExpires = 0
 	a.user = ""
+	a.bindingWarning = ""
 	a.needsLogin = false
 	a.lastError = ""
 	a.interactiveClient = newTrackingHTTPClient(&a.intCookieGen)
@@ -540,6 +588,7 @@ func (a *App) logoutWithCaller(ctx context.Context, callerToken string) (newToke
 	clear(a.visNotes)
 	clear(a.suppressedPub)
 	clear(a.suppressedVis)
+	clear(a.tickets)
 	clear(a.deskSessions)
 	if callerToken != "" {
 		newToken = randHex(32)
@@ -554,6 +603,16 @@ func (a *App) logoutWithCaller(ctx context.Context, callerToken string) (newToke
 		updateCancel()
 	}
 
+	// Even releasing leases may issue remote requests. Persist the intent
+	// first, without holding mu or letting a stale logout block a new login.
+	var intentErr error
+	if hasDev || !a.credStore.Supported() {
+		intentErr = a.persistLogoutIntent(myCredGen, devID, hasDev)
+		if intentErr != nil {
+			a.logger.Logf("警告：退出时写入凭据防恢复标记失败，立即尝试清理：%v", intentErr)
+			result.LocalClearErr = errors.Join(intentErr, a.clearCredStoreForGen(myCredGen, devID))
+		}
+	}
 	releaseClient := devClient
 	if !hadDevSess {
 		releaseClient = intClient
@@ -561,7 +620,7 @@ func (a *App) logoutWithCaller(ctx context.Context, callerToken string) (newToke
 	a.stopDetachedJobs(pubs, visitors, releaseClient, true)
 	cleanupAbortedPendingUpdate(abortedPending)
 	if hasDev && devID != "" {
-		a.revokeRemoteDevice(ctx, devID, devClient, hadDevSess, intClient, hadInt)
+		result.RemoteRevokeErr = a.revokeRemoteDevice(ctx, devID, devClient, hadDevSess, intClient, hadInt)
 	}
 	if hadInt {
 		rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -573,14 +632,16 @@ func (a *App) logoutWithCaller(ctx context.Context, callerToken string) (newToke
 		a.postWithClient(rctx, devClient, "logout", contract.Input{})
 		cancel()
 	}
-	clearErr = a.clearCredStoreForGen(myCredGen, devID)
-	if clearErr != nil {
-		a.logger.Logf("已退出登录，但清除本机设备凭据失败：%v", clearErr)
+	if intentErr == nil {
+		result.LocalClearErr = a.clearCredStoreForGen(myCredGen, devID)
+	}
+	if result.LocalClearErr != nil {
+		a.logger.Logf("已退出登录，但清除本机设备凭据失败：%v", result.LocalClearErr)
 	} else {
 		a.logger.Logf("已退出登录并清除本机设备凭据")
 	}
 	a.notifySummary()
-	return newToken, clearErr
+	return newToken, result
 }
 
 func (a *App) handleLogin(ctx context.Context, in contract.Input) ([]byte, int) {
@@ -596,9 +657,14 @@ func (a *App) handleLogin(ctx context.Context, in contract.Input) ([]byte, int) 
 	mySeq := a.nextLoginSeq
 	a.mu.Unlock()
 
-	remember := a.credStore.Supported()
+	requested := a.credStore.Supported()
 	if in.RememberDevice != nil {
-		remember = *in.RememberDevice && a.credStore.Supported()
+		requested = *in.RememberDevice
+	}
+	remember := requested && a.credStore.Supported()
+	bindingWarning := ""
+	if requested && !remember {
+		bindingWarning = "本次为临时登录，本机加密存储不可用，请恢复后重新登录并记住设备。"
 	}
 	loginIn := contract.Input{
 		Name:     in.Name,
@@ -632,7 +698,11 @@ func (a *App) handleLogin(ctx context.Context, in contract.Input) ([]byte, int) 
 		devBody, devCode := a.postWithClient(ctx, candidate, "device/issue", contract.Input{
 			DeviceName: hostName,
 		})
-		if devCode == 200 {
+		if devCode == 409 && strings.Contains(parseAPIError(devBody).Error, "上限") {
+			bindingWarning = "本次为临时登录，绑定设备数量已达上限，请在「已绑定设备」中解绑旧设备后重新登录。"
+		} else if devCode != 200 {
+			bindingWarning = fmt.Sprintf("本次为临时登录，服务端签发设备凭据失败（HTTP %d），请稍后重新登录并记住设备。", devCode)
+		} else {
 			var res struct {
 				DeviceID    string `json:"deviceId"`
 				DeviceToken string `json:"deviceToken"`
@@ -660,6 +730,8 @@ func (a *App) handleLogin(ctx context.Context, in contract.Input) ([]byte, int) 
 					devClient = dc
 					devExpires = ar.Expires
 				}
+			} else {
+				bindingWarning = "本次为临时登录，服务端返回的设备凭据无效，请检查控制台并重新登录。"
 			}
 		}
 	}
@@ -732,6 +804,7 @@ func (a *App) handleLogin(ctx context.Context, in contract.Input) ([]byte, int) 
 			// on the server. First obtain a fresh, unbound interactive session
 			// outside a.mu (without reusing any consumed one-time invite code).
 			saveErr = persistErr
+			bindingWarning = "本次为临时登录，无法保存本机加密凭据，请检查系统加密存储和数据目录后重新登录。"
 			boundCandidate := candidate
 
 			fallbackClient := newTrackingHTTPClient(nil)
@@ -815,9 +888,13 @@ func (a *App) handleLogin(ctx context.Context, in contract.Input) ([]byte, int) 
 	myCredGen := a.credGen
 	a.credLoadPending = false
 	a.credLoadStatus = ""
-	a.credClearPending = false
-	a.credClearStatus = ""
+	if devBound {
+		a.credClearPending = false
+		a.credClearStatus = ""
+	}
+	clear(a.probes.blocked)
 	a.user = accountName
+	a.bindingWarning = bindingWarning
 	a.instanceID = loginResp.InstanceID
 	a.allowLegacyInstance = loginResp.AllowLegacyInstance
 	a.interactiveClient = a.rebindClientJar(candidate, &a.intCookieGen)
@@ -883,6 +960,14 @@ func (a *App) handleLogin(ctx context.Context, in contract.Input) ([]byte, int) 
 	a.notifySummary()
 	a.TriggerReconcile()
 	a.triggerUpdateCheck()
+	// Extend only the desktop response, preserving existing portal fields.
+	var response map[string]json.RawMessage
+	if json.Unmarshal(data, &response) != nil || response == nil {
+		response = map[string]json.RawMessage{}
+	}
+	response["deviceBound"], _ = json.Marshal(devBound)
+	response["bindingWarning"], _ = json.Marshal(bindingWarning)
+	data, _ = json.Marshal(response)
 	return data, 200
 }
 

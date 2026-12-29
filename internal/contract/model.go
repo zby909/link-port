@@ -27,20 +27,23 @@ const (
 
 // Structured API error codes shared between control plane and desktop supervisor.
 const (
-	CodeSessionExpired = "SESSION_EXPIRED"
-	CodeDeviceRevoked  = "DEVICE_REVOKED"
-	CodeDeviceExpired  = "DEVICE_EXPIRED"
-	CodeMemberRevoked  = "MEMBER_REVOKED"
-	CodeAdminStopped   = "ADMIN_STOPPED"
-	CodeUserStopped    = "USER_STOPPED"
-	CodeLeaseExpired   = "LEASE_EXPIRED"
-	CodeLeaseConflict  = "LEASE_CONFLICT"
-	CodeServiceDeleted = "SERVICE_DELETED"
+	CodeDeskSessionExpired = "DESK_SESSION_EXPIRED"
+	CodeSessionExpired     = "SESSION_EXPIRED"
+	CodeDeviceRevoked      = "DEVICE_REVOKED"
+	CodeDeviceExpired      = "DEVICE_EXPIRED"
+	CodeMemberRevoked      = "MEMBER_REVOKED"
+	CodeAdminStopped       = "ADMIN_STOPPED"
+	CodeUserStopped        = "USER_STOPPED"
+	CodeLeaseExpired       = "LEASE_EXPIRED"
+	CodeLeaseConflict      = "LEASE_CONFLICT"
+	CodeServiceDeleted     = "SERVICE_DELETED"
 	// Deprecated: kept for wire compatibility with pre-3.2.1 clients; all loopback ports 1..65535 are allowed.
 	CodePortNotAllowed      = "PORT_NOT_ALLOWED"
 	CodeConfigChanged       = "CONFIG_CHANGED"
 	CodeTxConflict          = "TX_CONFLICT"
 	CodeTargetOffline       = "TARGET_OFFLINE"
+	CodeTargetUnreachable   = "TARGET_UNREACHABLE"
+	CodeTunnelProxyError    = "TUNNEL_PROXY_ERROR"
 	CodeReauthRequired      = "REAUTH_REQUIRED"
 	CodeStoppedNotPersisted = "STOPPED_NOT_PERSISTED"
 	CodeRateLimited         = "RATE_LIMITED"
@@ -120,11 +123,13 @@ type Service struct {
 	StopReason      string `json:"stopReason,omitempty"`      // "", "admin", "user"
 	ControlRevision uint64 `json:"controlRevision,omitempty"` // increments on stop/resume/config change
 	// Runtime fields computed by control plane (not persisted as active state).
-	Domain  string `json:"domain,omitempty"`
-	URL     string `json:"url,omitempty"`
-	Active  bool   `json:"active,omitempty"`
-	Online  bool   `json:"online,omitempty"`
-	Updated int64  `json:"updated,omitempty"`
+	PublisherDeviceID   string `json:"publisherDeviceId,omitempty"`
+	PublisherDeviceName string `json:"publisherDeviceName,omitempty"`
+	Domain              string `json:"domain,omitempty"`
+	URL                 string `json:"url,omitempty"`
+	Active              bool   `json:"active,omitempty"`
+	Online              bool   `json:"online,omitempty"`
+	Updated             int64  `json:"updated,omitempty"`
 }
 
 func (s Service) EffectiveProtocol() string {

@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>LinkPort {{VERSION}} · 私有 FRP 隧道网关</title>
     <link rel="stylesheet" href="/style.css" />
+    <script defer src="/qr.js"></script>
     <script defer src="/app.js"></script>
   </head>
   <body>
@@ -301,6 +302,22 @@
           </p>
           <button class="primary fill">开启本地映射</button>
         </form>
+
+        <section id="qrView" aria-labelledby="qrTitle" hidden>
+          <h3 id="qrTitle"></h3>
+          <div id="qrBox"></div>
+          <code id="qrUrl" dir="ltr"></code>
+          <p class="note">扫码访问时仍需登录有权限的 LinkPort 账号。</p>
+          <button type="button" class="primary fill" id="copyQrUrl" disabled>复制根地址</button>
+        </section>
+
+        <section id="diagnoseView" aria-labelledby="caption" hidden>
+          <div id="diagnoseResult" aria-live="polite" aria-atomic="true"></div>
+          <div class="actions">
+            <button type="button" class="minor" id="diagnoseRetry" disabled>重新检测</button>
+            <button type="button" class="primary" id="diagnoseCopy" disabled>复制诊断摘要</button>
+          </div>
+        </section>
 
         <form id="reauthForm" hidden>
           <p class="note mt0">

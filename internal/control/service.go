@@ -47,7 +47,7 @@ func (s *Server) handleStateLocked(name string, admin bool, me contract.User, se
 		if !admin && v.Owner != name && !v.Shared {
 			continue
 		}
-		st.Services = append(st.Services, s.serviceViewLocked(v, now))
+		st.Services = append(st.Services, s.serviceViewForLocked(v, now, name, admin))
 	}
 	for _, id := range slices.Sorted(maps.Keys(s.db.Devices)) {
 		dev := s.db.Devices[id]
@@ -270,7 +270,7 @@ func (s *Server) handleCreateLocked(name string, admin bool, me contract.User, s
 	res.txBaseVer = s.stateVer
 	res.hasTxCandidate = true
 	res.txNeedsElevation = true
-	res.payload = s.serviceViewLocked(v, now)
+	res.payload = s.serviceViewForLocked(v, now, name, admin)
 }
 
 func (s *Server) handleUpdateLocked(name string, sess session, service contract.Service, found, hasLease bool, in contract.Input, now int64, res *actionResult) {
@@ -329,7 +329,7 @@ func (s *Server) handleUpdateLocked(name string, sess session, service contract.
 			return nil, cancels
 		}
 	}
-	res.payload = s.serviceViewLocked(service, now)
+	res.payload = s.serviceViewForLocked(service, now, name, false)
 }
 
 func (s *Server) handleResumeLocked(name string, admin bool, sess session, service contract.Service, found bool, in contract.Input, now int64, res *actionResult) {
@@ -353,7 +353,7 @@ func (s *Server) handleResumeLocked(name string, admin bool, sess session, servi
 	res.txBaseVer = s.stateVer
 	res.hasTxCandidate = true
 	res.txNeedsElevation = !admin
-	res.payload = s.serviceViewLocked(service, now)
+	res.payload = s.serviceViewForLocked(service, now, name, admin)
 }
 
 func (s *Server) handleStopOrDeleteLocked(action, name string, admin bool, sess session, service contract.Service, found bool, in contract.Input, now int64, res *actionResult) {

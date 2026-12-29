@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -9,18 +10,52 @@ import (
 	"linkport/internal/contract"
 )
 
+const supervisorInterval = 15 * time.Second
+
+func (n *runtimeNote) retryAfter(delay time.Duration) {
+	n.retryAt = time.Now().Add(delay)
+	n.NextRetry = n.retryAt.Unix()
+}
+
+func (n runtimeNote) retryDeadline() time.Time {
+	if n.retryAt.IsZero() && n.NextRetry > 0 {
+		return time.Unix(n.NextRetry, 0)
+	}
+	return n.retryAt
+}
+
+func (a *App) nextSupervisorDelay(now time.Time) time.Duration {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delay := supervisorInterval
+	if a.paused || a.needsLogin || a.shuttingDown {
+		return delay
+	}
+	if a.verifyActive && !a.verification.retryAt.IsZero() {
+		delay = min(delay, a.verification.retryAt.Sub(now))
+	}
+	for _, notes := range []map[string]runtimeNote{a.pubNotes, a.visNotes} {
+		for _, n := range notes {
+			if !n.Blocked && !n.NeedsOK && n.NextRetry > 0 {
+				delay = min(delay, n.retryDeadline().Sub(now))
+			}
+		}
+	}
+	return max(250*time.Millisecond, delay)
+}
+
 func (a *App) supervisorLoop(ctx context.Context) {
-	ticker := time.NewTicker(15 * time.Second)
-	defer ticker.Stop()
+	timer := time.NewTimer(a.nextSupervisorDelay(time.Now()))
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-a.reconcileCh:
-			a.reconcileOnce(ctx)
-		case <-ticker.C:
-			a.reconcileOnce(ctx)
+		case <-timer.C:
 		}
+		a.reconcileOnce(ctx)
+		timer.Reset(a.nextSupervisorDelay(time.Now()))
 	}
 }
 
@@ -40,11 +75,81 @@ func checkApprovedInstance(savedID, serverID string, allowLegacy bool) (ok bool,
 	return false, false
 }
 
+// Accept an explicit empty array (authoritative deletion), never missing or
+// null services. Validate all entries before using even one to reap local jobs.
+func decodeStatusSnapshot(body []byte, user string) (contract.Status, map[string]contract.Service, bool) {
+	// Struct unmarshalling alone accepts "Services" and silently takes the
+	// last of duplicate keys. Neither is an authoritative empty inventory.
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if token, err := dec.Token(); err != nil || token != json.Delim('{') {
+		return contract.Status{}, nil, false
+	}
+	var st contract.Status
+	seen := make(map[string]bool)
+	for dec.More() {
+		key, err := dec.Token()
+		name, ok := key.(string)
+		if err != nil || !ok || seen[name] {
+			return contract.Status{}, nil, false
+		}
+		seen[name] = true
+		switch name {
+		case "me":
+			err = dec.Decode(&st.Me)
+		case "services":
+			err = dec.Decode(&st.Services)
+		case "instanceId":
+			err = dec.Decode(&st.InstanceID)
+		case "allowLegacyInstance":
+			err = dec.Decode(&st.AllowLegacyInstance)
+		default:
+			var discard json.RawMessage
+			err = dec.Decode(&discard)
+		}
+		if err != nil {
+			return contract.Status{}, nil, false
+		}
+	}
+	if token, err := dec.Token(); err != nil || token != json.Delim('}') || len(bytes.TrimSpace(body[dec.InputOffset():])) != 0 {
+		return contract.Status{}, nil, false
+	}
+	if user == "" || st.Me.Name != user || st.Services == nil {
+		return contract.Status{}, nil, false
+	}
+	services := make(map[string]contract.Service, len(st.Services))
+	for _, svc := range st.Services {
+		_, duplicate := services[svc.ID]
+		if duplicate || !svc.Valid() || !contract.ValidEmail(svc.Owner) || (svc.Owner != user && !svc.Shared) ||
+			(svc.StopReason != "" && svc.StopReason != contract.StopReasonAdmin && svc.StopReason != contract.StopReasonUser) {
+			return contract.Status{}, nil, false
+		}
+		services[svc.ID] = svc
+	}
+	return st, services, true
+}
+
 func (a *App) reconcileOnce(ctx context.Context) {
 	a.mu.Lock()
 	if a.shuttingDown || a.paused || a.needsLogin {
 		a.mu.Unlock()
 		return
+	}
+	// Consume due timers once, even when authentication or /state fails. An
+	// overdue retry must not turn a Portal outage into a 250ms polling loop.
+	started := time.Now()
+	a.expireClaimsLocked(started)
+	// Consume only the deadline. A failed /state must leave the jobs queued
+	// for the next successful snapshot without spinning on an overdue timer.
+	if !a.verification.retryAt.After(started) {
+		a.verification.retryAt = time.Time{}
+	}
+	for _, notes := range []map[string]runtimeNote{a.pubNotes, a.visNotes} {
+		for id, n := range notes {
+			if n.NextRetry > 0 && !n.retryDeadline().After(started) {
+				n.retryAt, n.NextRetry = time.Time{}, 0
+				notes[id] = n
+			}
+		}
 	}
 	hasDev := a.hasDevice
 	hasDevSess := a.hasDeviceSess
@@ -107,6 +212,11 @@ func (a *App) reconcileOnce(ctx context.Context) {
 		}
 	}
 	hasRunning = len(a.pubs) > 0 || len(a.visitors) > 0
+	pauseGen := a.pauseGen
+	if !hasRunning {
+		a.verifyActive = false
+		a.verification = verificationBatch{epoch: a.verification.epoch + 1}
+	}
 	a.mu.Unlock()
 
 	if len(desiredPubs) == 0 && len(desiredVis) == 0 && !hasRunning {
@@ -167,52 +277,52 @@ func (a *App) reconcileOnce(ctx context.Context) {
 		a.notifySummary()
 		return
 	}
-	var st contract.Status
-	if json.Unmarshal(body, &st) != nil {
+	st, svcMap, valid := decodeStatusSnapshot(body, user)
+	if !valid {
+		a.logger.Logf("控制台状态快照不完整或账号不匹配，跳过本轮清理与协调")
 		return
-	}
-	svcMap := make(map[string]contract.Service, len(st.Services))
-	for _, s := range st.Services {
-		svcMap[s.ID] = s
 	}
 
 	var deadPubs []*pubJob
 	var deadVis []*visJob
 	var checkVis []*visJob
 	a.mu.Lock()
-	if a.authGen == curGen {
-		a.instanceID = st.InstanceID
-		a.allowLegacyInstance = st.AllowLegacyInstance
-		for id, job := range a.pubs {
-			if !job.startedAt.Before(stateFetchedAt) {
-				continue
-			}
-			svc, exists := svcMap[id]
-			if !exists || svc.StopReason != "" || !svc.Active {
-				delete(a.pubs, id)
-				deadPubs = append(deadPubs, job)
-				if exists && svc.StopReason != "" {
-					msg := "服务已被停止，需手动恢复后再启动"
-					errCode := contract.CodeUserStopped
-					if svc.StopReason == contract.StopReasonAdmin {
-						msg = "服务已被管理员强制停止，需手动恢复"
-						errCode = contract.CodeAdminStopped
-					}
-					a.pubNotes[id] = runtimeNote{Phase: "已暂停", Error: msg, Code: errCode, Blocked: true}
+	if a.authGen != curGen || a.paused || a.pauseGen != pauseGen || a.shuttingDown {
+		a.mu.Unlock()
+		return
+	}
+	a.instanceID = st.InstanceID
+	a.allowLegacyInstance = st.AllowLegacyInstance
+	a.observeProbeInventoryLocked(svcMap, stateFetchedAt)
+	for id, job := range a.pubs {
+		if !job.startedAt.Before(stateFetchedAt) {
+			continue
+		}
+		svc, exists := svcMap[id]
+		if !exists || svc.StopReason != "" || (!svc.Active && !svc.Online) {
+			a.removePublisherLocked(id)
+			deadPubs = append(deadPubs, job)
+			if exists && svc.StopReason != "" {
+				msg := "服务已被停止，需手动恢复后再启动"
+				errCode := contract.CodeUserStopped
+				if svc.StopReason == contract.StopReasonAdmin {
+					msg = "服务已被管理员强制停止，需手动恢复"
+					errCode = contract.CodeAdminStopped
 				}
+				a.pubNotes[id] = runtimeNote{Phase: "已暂停", Error: msg, Code: errCode, Blocked: true}
 			}
 		}
-		for id, job := range a.visitors {
-			if !job.startedAt.Before(stateFetchedAt) {
-				continue
-			}
-			svc, exists := svcMap[id]
-			if !exists || !svc.Online || svc.StopReason != "" {
-				delete(a.visitors, id)
-				deadVis = append(deadVis, job)
-			} else if sessionRecovered {
-				checkVis = append(checkVis, job)
-			}
+	}
+	for id, job := range a.visitors {
+		if !job.startedAt.Before(stateFetchedAt) {
+			continue
+		}
+		svc, exists := svcMap[id]
+		if !exists || !svc.Online || svc.StopReason != "" {
+			delete(a.visitors, id)
+			deadVis = append(deadVis, job)
+		} else if sessionRecovered {
+			checkVis = append(checkVis, job)
 		}
 	}
 	a.mu.Unlock()
@@ -225,23 +335,7 @@ func (a *App) reconcileOnce(ctx context.Context) {
 		a.logger.Logf("检测到远程 TCP 映射 %s 目标已离线或失效，正在清理旧连接", job.service.Alias)
 		a.stopVisJob(job, nil, false)
 	}
-	for _, job := range checkVis {
-		_, hbCode, stopped := a.sendVisitorHeartbeat(ctx, job)
-		if stopped {
-			continue
-		}
-		if hbCode == 401 || hbCode == 403 || hbCode == 404 || hbCode == 410 {
-			a.mu.Lock()
-			isOwner := a.authGen == job.authGen && a.visitors[job.service.ID] == job
-			if isOwner {
-				delete(a.visitors, job.service.ID)
-			}
-			a.mu.Unlock()
-			if isOwner {
-				a.stopVisJob(job, nil, false)
-			}
-		}
-	}
+	a.verifyJobs(ctx, nil, checkVis)
 
 	for _, ap := range desiredPubs {
 		a.reconcileOnePub(ctx, curGen, ap, desiredPubGen[ap.ServiceID], st.InstanceID, st.AllowLegacyInstance, svcMap)
@@ -253,13 +347,21 @@ func (a *App) reconcileOnce(ctx context.Context) {
 }
 
 func (a *App) reconcileOnePub(ctx context.Context, authGen uint64, ap ApprovedPub, expectedSvcGen uint64, serverInstanceID string, allowLegacy bool, svcMap map[string]contract.Service) {
-	now := time.Now().Unix()
 	a.mu.Lock()
 	if a.authGen != authGen || a.paused || a.shuttingDown || a.svcGen[ap.ServiceID] != expectedSvcGen {
 		a.mu.Unlock()
 		return
 	}
-	if !a.isApprovedPubLocked(ap.ServiceID, ap.LocalPort) {
+	if !a.isApprovedPubLocked(ap.ServiceID, ap.LocalPort) || a.cfg.ApprovedPubs[ap.ServiceID] != ap {
+		a.mu.Unlock()
+		return
+	}
+	instOK, shouldBackfill := checkApprovedInstance(ap.InstanceID, serverInstanceID, allowLegacy)
+	if !instOK {
+		a.pubNotes[ap.ServiceID] = runtimeNote{
+			Phase: "待重新确认", Code: contract.CodeConfigChanged, NeedsOK: true,
+			Error: "服务端实例缺失或已变更，请打开控制台核对并重新手动启动",
+		}
 		a.mu.Unlock()
 		return
 	}
@@ -271,14 +373,14 @@ func (a *App) reconcileOnePub(ctx context.Context, authGen uint64, ap ApprovedPu
 		a.mu.Unlock()
 		return
 	}
+	svc, exists := svcMap[ap.ServiceID]
+	startPauseGen := a.pauseGen
 	note := a.pubNotes[ap.ServiceID]
-	if note.Blocked || note.NeedsOK || (note.NextRetry > 0 && now < note.NextRetry) {
+	if exists && (note.Blocked || note.NeedsOK || note.retryDeadline().After(time.Now())) {
 		a.mu.Unlock()
 		return
 	}
 	a.mu.Unlock()
-
-	svc, exists := svcMap[ap.ServiceID]
 	if !exists {
 		if err := a.updateConfig(func(cfg *Config) (bool, error) {
 			a.mu.Lock()
@@ -288,7 +390,7 @@ func (a *App) reconcileOnePub(ctx context.Context, authGen uint64, ap ApprovedPu
 				return false, nil
 			}
 			cur, ok := cfg.ApprovedPubs[ap.ServiceID]
-			if !ok || cur.Portal != ap.Portal || cur.Account != ap.Account {
+			if !ok || cur != ap {
 				return false, nil
 			}
 			delete(cfg.ApprovedPubs, ap.ServiceID)
@@ -316,21 +418,6 @@ func (a *App) reconcileOnePub(ctx context.Context, authGen uint64, ap ApprovedPu
 			a.pubNotes[ap.ServiceID] = runtimeNote{Phase: "已暂停", Error: msg, Code: code, Blocked: true}
 		}
 		a.mu.Unlock()
-		return
-	}
-	instOK, shouldBackfill := checkApprovedInstance(ap.InstanceID, serverInstanceID, allowLegacy)
-	if !instOK {
-		a.mu.Lock()
-		if a.authGen == authGen {
-			a.pubNotes[ap.ServiceID] = runtimeNote{
-				Phase:   "待重新确认",
-				Error:   "服务端实例已变更（例如从备份恢复），请打开控制台核对并重新手动启动",
-				Code:    contract.CodeConfigChanged,
-				NeedsOK: true,
-			}
-		}
-		a.mu.Unlock()
-		a.logger.Logf("服务 %s 所属服务端实例已变更，暂停自动拉起等待确认", svc.Alias)
 		return
 	}
 	if svc.Port != ap.LocalPort || svc.EffectiveProtocol() != ap.Protocol || svc.Shared != ap.Shared || svc.RewriteLocal != ap.RewriteLocal || (ap.ControlRevision != 0 && svc.ControlRevision != 0 && svc.ControlRevision != ap.ControlRevision) {
@@ -370,11 +457,11 @@ func (a *App) reconcileOnePub(ctx context.Context, authGen uint64, ap ApprovedPu
 	}, false, &authGen, &expectedSvcGen)
 	if code != 200 {
 		a.mu.Lock()
-		if a.authGen == authGen && a.svcGen[ap.ServiceID] == expectedSvcGen {
+		if a.authGen == authGen && a.pauseGen == startPauseGen && a.svcGen[ap.ServiceID] == expectedSvcGen {
 			cur := a.pubNotes[ap.ServiceID]
 			if !cur.Blocked && !cur.NeedsOK {
 				cur.RetryCount++
-				cur.NextRetry = time.Now().Add(jitteredBackoff(cur.RetryCount - 1)).Unix()
+				cur.retryAfter(jitteredBackoff(cur.RetryCount - 1))
 				if cur.Phase == "" {
 					cur.Phase = "等待重连"
 				}
@@ -386,13 +473,21 @@ func (a *App) reconcileOnePub(ctx context.Context, authGen uint64, ap ApprovedPu
 }
 
 func (a *App) reconcileOneVisitor(ctx context.Context, authGen uint64, av ApprovedVisitor, expectedSvcGen uint64, serverInstanceID string, allowLegacy bool, svcMap map[string]contract.Service) {
-	now := time.Now().Unix()
 	a.mu.Lock()
 	if a.authGen != authGen || a.paused || a.shuttingDown || a.svcGen[av.ServiceID] != expectedSvcGen {
 		a.mu.Unlock()
 		return
 	}
-	if !a.isApprovedVisitorLocked(av.ServiceID, av.BindPort) {
+	if !a.isApprovedVisitorLocked(av.ServiceID, av.BindPort) || a.cfg.ApprovedVisitors[av.ServiceID] != av {
+		a.mu.Unlock()
+		return
+	}
+	instOK, shouldBackfill := checkApprovedInstance(av.InstanceID, serverInstanceID, allowLegacy)
+	if !instOK {
+		a.visNotes[av.ServiceID] = runtimeNote{
+			Phase: "待重新确认", Code: contract.CodeConfigChanged, NeedsOK: true,
+			Error: "服务端实例缺失或已变更，请重新手动建立 TCP 映射",
+		}
 		a.mu.Unlock()
 		return
 	}
@@ -404,14 +499,20 @@ func (a *App) reconcileOneVisitor(ctx context.Context, authGen uint64, av Approv
 		a.mu.Unlock()
 		return
 	}
+	svc, exists := svcMap[av.ServiceID]
+	if exists && !av.matchesTarget(svc) {
+		a.visNotes[av.ServiceID] = visitorTargetChanged()
+		a.mu.Unlock()
+		return
+	}
+	startPauseGen := a.pauseGen
 	note := a.visNotes[av.ServiceID]
-	if note.Blocked || note.NeedsOK || (note.NextRetry > 0 && now < note.NextRetry) {
+	if exists && (note.Blocked || note.NeedsOK || note.retryDeadline().After(time.Now())) {
 		a.mu.Unlock()
 		return
 	}
 	a.mu.Unlock()
 
-	svc, exists := svcMap[av.ServiceID]
 	if !exists {
 		if err := a.updateConfig(func(cfg *Config) (bool, error) {
 			a.mu.Lock()
@@ -421,7 +522,7 @@ func (a *App) reconcileOneVisitor(ctx context.Context, authGen uint64, av Approv
 				return false, nil
 			}
 			cur, ok := cfg.ApprovedVisitors[av.ServiceID]
-			if !ok || cur.Portal != av.Portal || cur.Account != av.Account {
+			if !ok || cur != av {
 				return false, nil
 			}
 			delete(cfg.ApprovedVisitors, av.ServiceID)
@@ -432,20 +533,6 @@ func (a *App) reconcileOneVisitor(ctx context.Context, authGen uint64, av Approv
 		a.mu.Lock()
 		if a.authGen == authGen {
 			delete(a.visNotes, av.ServiceID)
-		}
-		a.mu.Unlock()
-		return
-	}
-	instOK, shouldBackfill := checkApprovedInstance(av.InstanceID, serverInstanceID, allowLegacy)
-	if !instOK {
-		a.mu.Lock()
-		if a.authGen == authGen {
-			a.visNotes[av.ServiceID] = runtimeNote{
-				Phase:   "待重新确认",
-				Error:   "服务端实例已变更，请重新手动建立 TCP 映射",
-				Code:    contract.CodeConfigChanged,
-				NeedsOK: true,
-			}
 		}
 		a.mu.Unlock()
 		return
@@ -466,11 +553,10 @@ func (a *App) reconcileOneVisitor(ctx context.Context, authGen uint64, av Approv
 	}
 	if !svc.Online || svc.StopReason != "" {
 		a.mu.Lock()
-		if a.authGen == authGen {
-			a.visNotes[av.ServiceID] = runtimeNote{
-				Phase:     "等待目标上线",
-				NextRetry: time.Now().Add(15 * time.Second).Unix(),
-			}
+		if a.authGen == authGen && a.svcGen[av.ServiceID] == expectedSvcGen && a.pauseGen == startPauseGen && a.isApprovedVisitorLocked(av.ServiceID, av.BindPort) {
+			n := runtimeNote{Phase: "等待目标上线"}
+			n.retryAfter(supervisorInterval)
+			a.visNotes[av.ServiceID] = n
 		}
 		a.mu.Unlock()
 		return
@@ -480,14 +566,14 @@ func (a *App) reconcileOneVisitor(ctx context.Context, authGen uint64, av Approv
 		ID:       av.ServiceID,
 		BindPort: av.BindPort,
 		Auto:     true,
-	}, false, &authGen, &expectedSvcGen)
+	}, false, &authGen, &expectedSvcGen, nil)
 	if code != 200 {
 		a.mu.Lock()
-		if a.authGen == authGen && a.svcGen[av.ServiceID] == expectedSvcGen {
+		if a.authGen == authGen && a.pauseGen == startPauseGen && a.svcGen[av.ServiceID] == expectedSvcGen {
 			cur := a.visNotes[av.ServiceID]
 			if !cur.Blocked && !cur.NeedsOK {
 				cur.RetryCount++
-				cur.NextRetry = time.Now().Add(jitteredBackoff(cur.RetryCount - 1)).Unix()
+				cur.retryAfter(jitteredBackoff(cur.RetryCount - 1))
 				a.visNotes[av.ServiceID] = cur
 			}
 		}

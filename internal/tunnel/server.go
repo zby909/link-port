@@ -25,13 +25,16 @@ import (
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	plugin "github.com/fatedier/frp/pkg/plugin/server"
 	"github.com/fatedier/frp/server"
+
+	"linkport/internal/contract"
+	"linkport/internal/web/notice"
 )
 
 // Authorizer validates dynamic frpc sessions, proxy registrations, and STCP
 // data connections against LinkPort's live control-plane state.
 type Authorizer interface {
 	AuthorizeLogin(user, token, clientAddr string) (ownerKey string, ok bool, reason string)
-	AuthorizeNewProxy(user, token, proxyName, proxyType string, customDomains []string, hostRewrite, sk string, allowUsers []string, clientAddr string) (ok bool, reason string)
+	AuthorizeNewProxy(user, token, proxyName, proxyType string, customDomains []string, hostRewrite, sk string, allowUsers []string, clientAddr string, supportsProxyError bool) (ok bool, reason string)
 	OnCloseProxy(user, token, proxyName, clientAddr string)
 	AuthorizePing(user, token string) (ok bool, reason string)
 	AuthorizeWorkConn(user, token string) (ok bool, reason string)
@@ -40,6 +43,8 @@ type Authorizer interface {
 
 // VhostOptions configures a single authenticated subdomain HTTP/WS/SSE proxy pass.
 type VhostOptions struct {
+	PublicBase      string
+	TrustProxyError bool
 	PublicScheme    string
 	Domain          string
 	StripCookieName string
@@ -75,6 +80,8 @@ type connTagKey struct{}
 type vhostMetaKey struct{}
 
 type vhostMeta struct {
+	publicBase      string
+	trustProxyError bool
 	publicOrigin    string
 	publicScheme    string
 	domain          string
@@ -341,13 +348,7 @@ func StartServer(auth Authorizer) (*Server, error) {
 			}
 		},
 		ModifyResponse: modifyVhostResponse,
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
-				return
-			}
-			forcePrivateNoStore(w.Header())
-			http.Error(w, "本机服务暂时不可达，请确认目标端口已启动", http.StatusBadGateway)
-		},
+		ErrorHandler:   vhostError,
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -529,6 +530,8 @@ func (s *Server) ServeVhost(w http.ResponseWriter, r *http.Request, opts VhostOp
 		scheme = "https"
 	}
 	meta := vhostMeta{
+		publicBase:      opts.PublicBase,
+		trustProxyError: opts.TrustProxyError,
 		publicOrigin:    scheme + "://" + opts.Domain,
 		publicScheme:    scheme,
 		domain:          opts.Domain,
@@ -551,11 +554,37 @@ func (s *Server) ServeVhost(w http.ResponseWriter, r *http.Request, opts VhostOp
 			stripCookie(clone.Header, reserved)
 		}
 	}
-	s.vhostProxy.ServeHTTP(w, clone)
+	s.vhostProxy.ServeHTTP(interimHeaderFilter{w}, clone)
+}
+
+func vhostError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+		return
+	}
+	meta, _ := r.Context().Value(vhostMetaKey{}).(vhostMeta)
+	p := notice.Problem{Status: http.StatusBadGateway, Code: contract.CodeTunnelProxyError, Title: "隧道连接异常", Message: "请求未能通过隧道，请稍后重试或联系服务提供者检查连接。"}
+	p.Write(w, r, meta.publicBase)
 }
 
 func modifyVhostResponse(res *http.Response) error {
 	meta, ok := res.Request.Context().Value(vhostMetaKey{}).(vhostMeta)
+	// Older publishers did not strip application-supplied error markers.
+	// Consume the marker only on a capable lease, but never forward it.
+	unreachable := meta.trustProxyError && res.StatusCode == http.StatusBadGateway && res.Header.Get(proxyErrorHeader) == contract.CodeTargetUnreachable
+	internalCompressed := res.Header.Get(internalCompressedHeader) == "1"
+	stripInternalHeaders(res)
+	if unreachable {
+		if res.Body != nil {
+			_ = res.Body.Close()
+		}
+		p := notice.Problem{Status: http.StatusBadGateway, Code: contract.CodeTargetUnreachable, Title: "暂时无法连接本机应用", Message: "隧道已连接，请确认提供服务的电脑上已启动目标应用，然后重试。"}
+		header, body := p.Render(res.Request, meta.publicBase)
+		res.Header, res.Trailer, res.TransferEncoding = header, nil, nil
+		res.Uncompressed = false
+		res.ContentLength, _ = strconv.ParseInt(header.Get("Content-Length"), 10, 64) // HEAD has no body.
+		res.Body = io.NopCloser(bytes.NewReader(body))
+		return nil
+	}
 	if !ok {
 		return nil
 	}
@@ -563,8 +592,6 @@ func modifyVhostResponse(res *http.Response) error {
 	// 1. Capture internal compression marker and upstream cache directives BEFORE
 	// enforcing private cache policy, and protect authenticated private subdomain
 	// responses from shared CDN caches and upstream Clear-Site-Data / reserved cookie tampering.
-	internalCompressed := res.Header.Get(internalCompressedHeader) == "1"
-	res.Header.Del(internalCompressedHeader)
 	origCC := res.Header.Values("Cache-Control")
 	hasNoTransform := hasHeaderToken(origCC, "no-transform")
 	hasNoStore := hasHeaderToken(origCC, "no-store")
@@ -830,6 +857,7 @@ func (s *Server) handlePlugin(w http.ResponseWriter, r *http.Request) {
 			c.Sk,
 			c.AllowUsers,
 			connID,
+			c.User.Metas[proxyErrorCapability] == "1",
 		)
 		writePluginResp(w, ok, reason)
 	case plugin.OpCloseProxy:

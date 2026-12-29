@@ -43,6 +43,7 @@ func Handler(api http.Handler) http.Handler {
 	})
 	mux.HandleFunc("GET /{$}", serveStaticBytes("text/html; charset=utf-8", indexHTML))
 	mux.HandleFunc("GET /index.html", serveStaticBytes("text/html; charset=utf-8", indexHTML))
+	mux.HandleFunc("GET /qr.js", serveStaticBytes("text/javascript; charset=utf-8", renderTemplateAsset("ui/qr.js")))
 	mux.HandleFunc("GET /app.js", serveStaticBytes("text/javascript; charset=utf-8", appJS))
 	mux.Handle("GET /", fileServer)
 

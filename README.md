@@ -14,7 +14,7 @@
   <a href="https://github.com/zby909/link-port/actions/workflows/deploy-stacknest.yml">
     <img src="https://github.com/zby909/link-port/actions/workflows/deploy-stacknest.yml/badge.svg" alt="CI Status" />
   </a>
-  <img src="https://img.shields.io/badge/Version-3.4.0-10b981?style=flat" alt="Version 3.4.0" />
+  <img src="https://img.shields.io/badge/Version-3.5.0-10b981?style=flat" alt="Version 3.5.0" />
   <img src="https://img.shields.io/badge/Go-1.27.4+-00ADD8?style=flat&logo=go&logoColor=white" alt="Go 1.27.4+" />
   <img src="https://img.shields.io/badge/FRP-v0.72.1-0ea5e9?style=flat" alt="FRP v0.72.1" />
   <img src="https://img.shields.io/badge/Docker-scratch%20%7C%20linux%2Famd64-2496ED?style=flat&logo=docker&logoColor=white" alt="Docker scratch" />
@@ -50,9 +50,10 @@
 
 | 模块 | 能力亮点 |
 | --- | --- |
-| **独立子域网关 & 弱网加速** | 按成员短用户名自动分配 `https://lp-<handle>-<alias>.example.com/` 防撞名；支持私有/共享访问、SSO 隔离 Cookie、Safari/iOS `crossorigin` 兼容重写；客户端内嵌内存 Gzip + 调优 `yamux` 多路复用（自动跳过 SSE 与 `no-store`） |
-| **私密 TCP 映射（STCP）** | 基于 `stcp` over `wss`（443），公网**零裸端口暴露**；连接级鉴权（`OpNewUserConn`），支持 SSH、RDP、数据库等任意 TCP 协议 |
-| **跨平台后台桌面端** | **Windows**：原生任务栏托盘、DPAPI 加密凭据、HKCU 开机静默自启；**macOS（Apple Silicon & Intel）**：Keychain 凭据存储、`LaunchAgent` 登录后台自启、单实例唤醒控制台（两者绑定设备后支持后台自启、休眠唤醒与进程重启自动恢复）；**Linux**：单文件 CLI，仅内存保存凭据（活跃隧道内建 FRP 重连，租约失效或进程重启后需重新登录） |
+| **独立子域网关 & 手机即用** | 按成员短用户名自动分配 `https://lp-<handle>-<alias>.example.com/` 防撞名；支持私有/共享访问、SSO 隔离 Cookie、Safari/iOS `crossorigin` 兼容重写、纯本地零依赖 SVG 扫码直达、统一严格 CSP 移动端错误页（`502`/`503` 自动区分浏览器与 API，保留本地应用原始错误）；客户端内嵌内存 Gzip + 调优 `yamux` 多路复用 |
+| **私密 TCP 映射（STCP）** | 基于 `stcp` over `wss`（443），公网**零裸端口暴露**；连接级鉴权（`OpNewUserConn`），支持 SSH、RDP、数据库等任意 TCP 协议；固定端口自动恢复绑定远端目标所有者与端口，目标变更需重新确认 |
+| **跨平台后台桌面端** | **Windows**：原生任务栏托盘、DPAPI 加密凭据、HKCU 开机静默自启；**macOS（Apple Silicon & Intel）**：Keychain 凭据存储、`LaunchAgent` 登录后台自启、单实例唤醒控制台；**Linux**：单文件 CLI（内存凭据）。全平台支持休眠唤醒检测、`RequestID` 租约幂等恢复、发布设备来源识别 |
+| **本机端口探活 & 一键诊断** | 桌面端轻量回环探测 `127.0.0.1:<port>`（Web 自动低频探活，TCP 按需手动诊断），区分「隧道在线 · 端口可达」与「端口未监听」；内置连接诊断面板与白名单脱敏摘要一键复制 |
 | **事务化在线自更新** | 受鉴权无重定向拉取构建期只读 `/downloads/manifest.json`，校验目标版本、SHA-256 与 PE / ELF / Mach-O 64 位必要结构；经事务回执、目标锁、备份及启动就绪握手原子替换，确认归属的替换异常或新版启动失败时尝试自动回滚 |
 | **精细权限与秒级熔断** | 邀请制成员管理（成员可自由配置 `127.0.0.1` 任意端口 `1–65535`）、自助改密、一次性重置码、高危操作 15 分钟二次提权；停服/删服务/吊销设备**先在内存秒级掐断活流再落盘** |
 
@@ -186,7 +187,7 @@ docker run -d --name linkport --restart unless-stopped \
        （Intel 机型将文件名替换为 `LinkPort-darwin-amd64`。）
      - 登录勾选 **「记住本机设备」** 即写入 macOS **Keychain**；开启 **「开机自启」** 自动维护 `~/Library/LaunchAgents/top.linkport.desk.plist` 登录后静默后台挂机；后台运行期间再次运行程序会自动唤起浏览器控制台，并支持在线检查更新。
    - **Linux x64**（`LinkPort-linux-amd64.zip`）：解压后直接运行，凭据仅保存在当前进程内存（活跃隧道断网时由内嵌 FRP 重连，租约失效或进程重启后需重新登录），支持命令行参数与在线自更新。
-3. **发布与访问**：在需要暴露服务的电脑添加服务（Windows / macOS 绑定本机设备后可勾选「后台自启」）并启动。外网访问 **Web 应用**直接用浏览器打开专属子域；访问 **纯 TCP 服务**在外网电脑运行桌面端 → **「远程 TCP 接入」** → 连接 `127.0.0.1:<映射端口>`。
+3. **发布、诊断与访问**：在需要暴露服务的电脑添加服务并启动（桌面端自动检测本机 Web 端口是否监听，点击 **「诊断」** 可查看链路状态并复制脱敏摘要）。外网访问 **Web 应用**可直接点击 **「扫码」** 用手机扫描纯本地生成的二维码或打开专属子域（仍需统一登录鉴权）；访问 **纯 TCP 服务**在外网电脑运行桌面端 → **「远程 TCP 接入」** → 连接 `127.0.0.1:<映射端口>`。
 
 <details>
 <summary>桌面端命令行参数</summary>
@@ -205,7 +206,7 @@ docker run -d --name linkport --restart unless-stopped \
 
 - **最小暴露面**：硬性仅转发 `127.0.0.1:<port>`，公网不开放裸 TCP 端口。
 - **强认证与隔离**：PBKDF2-SHA256（60 万次迭代）密码哈希；`__Host-` + `HttpOnly` + `Secure` + `SameSite` 隔离 Cookie 且转发前剥离内部 Cookie；敏感管理操作需 15 分钟二次密码提权（`REAUTH_REQUIRED`）。
-- **本机凭据保护与控制台防护**：Windows 使用当前用户 DPAPI，macOS 通过系统 Keychain 保存设备凭据，Linux 仅使用进程内存。macOS 凭据经 `/usr/bin/security -i` 标准输入写入，不通过命令行参数传递；登出或解绑时先在锁外立即断开隧道再清理凭据，清除失败会持久化防恢复标记并后台重试、在界面持续告警。本地控制台仅监听 `127.0.0.1` 随机端口，采用 30 秒一次性启动票据、`X-Desk` 会话令牌与严格 CSP / `Origin` / `Sec-Fetch-Site` 校验；macOS 单实例唤醒通道校验 `LOCAL_PEERCRED` 同用户 UID。
+- **本机凭据保护与控制台防护**：Windows 使用当前用户 DPAPI，macOS 通过系统 Keychain 保存设备凭据，Linux 仅使用进程内存。macOS 凭据经 `/usr/bin/security -i` 标准输入写入，不通过命令行参数传递；登出或解绑时先持久化防恢复意图并立即断开隧道再清理凭据，即使持久后端临时不可用也绝不误删防恢复标记，清除失败将后台重试并在界面持续告警。本地控制台仅监听 `127.0.0.1` 随机端口，采用 30 秒一次性启动票据、`X-Desk` 会话令牌与严格 CSP / `Origin` / `Sec-Fetch-Site` 校验；本机端口探测严格只拨号已授权回环目标并拒绝探测控制台与 TCP 映射端口；二维码仅编码正式 HTTPS 根地址，绝不含票据或凭据。
 - **先断流后落盘**：停服、删服务、吊销设备或改密踢人时先在内存秒级断连再原子落盘，搭配 `InstanceID` 防止实例重建误挂旧端口。
 - **事务化在线自更新**：通过 HTTPS 获取受鉴权的构建期只读清单，校验版本、SHA-256 与目标平台二进制必要结构（PE / ELF / Mach-O 64 位头、入口指令及 Apple Silicon 签名段范围），并拒绝在全局可写目录执行替换。更新采用独立事务回执、目标锁、非继承 `runner.lock`、备份及启动就绪握手；检测到可确认归属的替换异常或新版启动失败时尝试自动回滚（POSIX 采用无空窗先备份后替换；Windows 若在替换瞬间断电导致主程序缺失，可直接运行同目录 `.linkport-tx-*-backup.exe` 自动校验并恢复原程序）；文件状态不明时保留备份供人工恢复。
 
@@ -229,9 +230,9 @@ link-port/
 │   ├── contract/        # 共享模型、错误码、版本号与严格 SemVer 校验
 │   ├── control/         # 控制面、子域网关、状态持久化与备份恢复
 │   ├── credential/      # Windows DPAPI / macOS Keychain 本机加密凭据存储
-│   ├── desktop/         # 桌面后台协调器、本地控制台 API、事务化自更新器
+│   ├── desktop/         # 桌面后台协调器、端口探活诊断、唤醒恢复与自更新器
 │   ├── tunnel/          # 内嵌 FRP 封装、客户端 Gzip 插件、yamux 调优
-│   └── web/             # 内嵌零依赖原生 Web 控制台
+│   └── web/             # 内嵌零依赖原生 Web 控制台、本地 SVG 二维码与严格 CSP 网关错误页
 ├── deploy/              # Cloudflare Worker 兼容转发脚本
 ├── Dockerfile           # 多阶段 scratch 构建（内置四端下载包、横幅校验与 manifest.json）
 └── .github/workflows/   # Ubuntu (-race) + Windows + macOS 15 (arm64/intel) CI 与 GHCR 发布
@@ -243,7 +244,7 @@ link-port/
 ```bash
 # 格式化、语法检查、静态分析与全量测试
 gofmt -l cmd internal
-node --check internal/web/ui/app.js
+node --check internal/web/ui/qr.js && node --check internal/web/ui/app.js
 go vet ./...
 go test -v -count=1 ./...
 
@@ -256,7 +257,7 @@ CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags="-s -w -X ma
 CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.portalURL=$PORTAL_URL"      -o LinkPort-linux-amd64       ./cmd/desk
 
 # 构建 Docker 镜像
-docker build --platform linux/amd64 -t linkport:3.4.0 .
+docker build --platform linux/amd64 -t linkport:3.5.0 .
 
 # 管理员加密备份与恢复（导出成员、服务、策略与日志，不含密码与设备凭据）
 go run ./cmd/roster -url https://portal.example.com -key-file ADMIN_KEY -archive backup.lpb save

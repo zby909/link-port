@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -52,6 +53,11 @@ func (a *App) insertDeskSessionLocked(token string, now int64) {
 	a.deskSessions[token] = deskSession{LastUsed: now}
 }
 
+func deskSessionExpired(w http.ResponseWriter) {
+	w.WriteHeader(http.StatusForbidden)
+	_ = json.NewEncoder(w).Encode(apiError{Error: "当前控制台标签页会话已失效，请重新打开控制台", Code: contract.CodeDeskSessionExpired})
+}
+
 func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	origin, site := r.Header.Get("Origin"), r.Header.Get("Sec-Fetch-Site")
 	if r.Method != http.MethodPost ||
@@ -63,12 +69,33 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 
+	action := strings.TrimPrefix(r.URL.Path, "/api/")
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, contract.MaxMessage))
 	var in contract.Input
-	if json.NewDecoder(http.MaxBytesReader(w, r.Body, contract.MaxMessage)).Decode(&in) != nil {
+	var connect struct {
+		ID        string `json:"id"`
+		BindPort  int    `json:"bindPort"`
+		AutoStart *bool  `json:"autoStart"`
+		visitorTarget
+	}
+	if action == "connect" {
+		dec.DisallowUnknownFields()
+		if dec.Decode(&connect) != nil || dec.Decode(new(any)) != io.EOF {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(apiError{Error: "TCP 接入请求格式无效"})
+			return
+		}
+	} else if action == "diagnose" {
+		var ok bool
+		if in.ID, ok = decodeDiagnosisID(dec); !ok || r.URL.RawQuery != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(apiError{Error: "诊断请求只允许提供服务 id"})
+			return
+		}
+	} else if dec.Decode(&in) != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	action := strings.TrimPrefix(r.URL.Path, "/api/")
 
 	// Single bootstrap endpoint exchanging a 30s one-time launch ticket for a tab session.
 	if action == "exchange" {
@@ -98,7 +125,7 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	callerTok, valid := a.validateDeskSession(r)
 	if !valid {
-		http.Error(w, `{"error":"控制台会话已失效，请重新打开控制台"}`, http.StatusForbidden)
+		deskSessionExpired(w)
 		return
 	}
 
@@ -116,6 +143,9 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "local":
 		data = a.buildLocalSnapshot()
 		code = 200
+
+	case "diagnose":
+		data, code = a.diagnose(r.Context(), in.ID)
 
 	case "update/check":
 		st := a.CheckUpdate(r.Context(), true)
@@ -138,35 +168,13 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		code = 200
 
 	case "prefs":
-		code = 200
-		toggledOS := false
-		var prevOS bool
-		if in.LaunchOnStartup != nil && a.autostart != nil && a.autostart.Supported() {
-			prevOS, _ = a.autostart.Enabled()
-			if err := a.autostart.SetEnabled(*in.LaunchOnStartup); err != nil {
-				data, code = rejected("更新开机自启失败：" + err.Error())
+		if in.LaunchOnStartup != nil {
+			if err := a.SetLaunchOnStartup(*in.LaunchOnStartup); err != nil {
+				data, code = rejectedCode(500, "", err.Error())
 				break
 			}
-			toggledOS = true
 		}
-		if err := a.updateConfig(func(cfg *Config) (bool, error) {
-			changed := false
-			if in.LaunchOnStartup != nil && a.autostart != nil && a.autostart.Supported() && cfg.LaunchOnStartup != *in.LaunchOnStartup {
-				cfg.LaunchOnStartup = *in.LaunchOnStartup
-				changed = true
-			}
-			return changed, nil
-		}); err != nil {
-			if toggledOS {
-				_ = a.autostart.SetEnabled(prevOS)
-			}
-			data, code = rejectedCode(500, "", "保存本机配置失败："+err.Error())
-			break
-		}
-		if toggledOS {
-			a.logger.Logf("开机自启已设置为：%v", *in.LaunchOnStartup)
-		}
-		data = a.buildLocalSnapshot()
+		data, code = a.buildLocalSnapshot(), 200
 
 	case "pause":
 		a.PauseAll()
@@ -240,28 +248,15 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				a.mu.Lock()
 				sameGen := a.authGen == preAuthGen && a.svcGen[in.ID] == preSvcGen && a.visApproveGen[in.ID] == preAppGen
-				var bindPort int
-				var alias string
-				if sameGen {
-					if vj := a.visitors[in.ID]; vj != nil {
-						bindPort = vj.bindPort
-						alias = vj.service.Alias
-					}
+				var approval ApprovedVisitor
+				if vj := a.visitors[in.ID]; sameGen && vj != nil && vj.service.ID == in.ID && validVisitorTarget(vj.service) {
+					approval = a.visitorApprovalLocked(vj.service, vj.bindPort)
 				}
-				user := a.user
-				instID := a.instanceID
 				a.mu.Unlock()
-				if !sameGen || bindPort <= 0 || user == "" {
+				if approval.BindPort <= 0 || approval.Account == "" {
 					return false, nil
 				}
-				cfg.ApprovedVisitors[in.ID] = ApprovedVisitor{
-					ServiceID:  in.ID,
-					Alias:      alias,
-					Portal:     a.portal,
-					Account:    user,
-					InstanceID: instID,
-					BindPort:   bindPort,
-				}
+				cfg.ApprovedVisitors[in.ID] = approval
 				wroteApproval = true
 				return true, nil
 			}
@@ -338,6 +333,10 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			data, code = rejectedCode(500, "", "保存自动启动配置失败："+err.Error())
 			break
 		}
+		if *in.AutoStart && !wroteApproval {
+			data, code = rejectedCode(409, contract.CodeTxConflict, "本机没有可设置自启的运行任务，请先在本机启动发布或建立固定端口映射")
+			break
+		}
 		if conflict {
 			data, code = rejectedCode(409, contract.CodeTxConflict, "自动启动配置已被并发更新，请重试")
 			break
@@ -364,11 +363,17 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		data, code = a.startPublish(r.Context(), in, true)
 
 	case "connect":
-		data, code = a.startVisitor(r.Context(), in, true)
+		if connect.Owner == "" || connect.Port < 1 || connect.Port > 65535 || connect.Protocol != contract.ProtocolTCP {
+			data, code = rejectedCode(409, contract.CodeConfigChanged, "缺少已确认的 TCP 目标，请刷新后重新确认")
+			break
+		}
+		in = contract.Input{ID: connect.ID, BindPort: connect.BindPort, AutoStart: connect.AutoStart}
+		data, code = a.startVisitorWithGen(r.Context(), in, true, nil, nil, &connect.visitorTarget)
 
 	case "disconnect":
 		a.mu.Lock()
 		a.svcGen[in.ID]++
+		a.cancelStartingLocked(in.ID)
 		a.visApproveGen[in.ID]++
 		curVisAppGen := a.visApproveGen[in.ID]
 		curAuthGen := a.authGen
@@ -416,10 +421,14 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		data, code = a.handleLogin(r.Context(), in)
 
 	case "logout":
-		newTok, clearErr := a.logoutWithCaller(r.Context(), callerTok)
+		newTok, result := a.logoutWithCaller(r.Context(), callerTok)
+		if newTok == "" {
+			deskSessionExpired(w)
+			return
+		}
 		resp := map[string]any{"ok": true, "token": newTok}
-		if clearErr != nil {
-			resp["warning"] = "已退出登录，但清除本机凭据文件失败：" + clearErr.Error()
+		if warning := result.Warning(); warning != "" {
+			resp["warning"] = warning
 		}
 		data, _ = json.Marshal(resp)
 		code = 200
@@ -437,6 +446,7 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "stop":
 		a.mu.Lock()
 		a.svcGen[in.ID]++
+		a.cancelStartingLocked(in.ID)
 		a.pubApproveGen[in.ID]++
 		a.visApproveGen[in.ID]++
 		curPubAppGen := a.pubApproveGen[in.ID]
@@ -445,7 +455,8 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.suppressedPub[in.ID] = true
 		a.suppressedVis[in.ID] = true
 		p := a.pubs[in.ID]
-		delete(a.pubs, in.ID)
+		a.removePublisherLocked(in.ID)
+		delete(a.probes.blocked, in.ID)
 		v := a.visitors[in.ID]
 		delete(a.visitors, in.ID)
 		delete(a.pubNotes, in.ID)
@@ -520,6 +531,7 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if a.authGen == preAuthGen {
 				sameAuth = true
 				a.svcGen[in.ID]++
+				a.cancelStartingLocked(in.ID)
 				a.pubApproveGen[in.ID]++
 				a.visApproveGen[in.ID]++
 				curPubAppGen = a.pubApproveGen[in.ID]
@@ -527,7 +539,8 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				a.suppressedPub[in.ID] = true
 				a.suppressedVis[in.ID] = true
 				p = a.pubs[in.ID]
-				delete(a.pubs, in.ID)
+				a.removePublisherLocked(in.ID)
+				delete(a.probes.blocked, in.ID)
 				v = a.visitors[in.ID]
 				delete(a.visitors, in.ID)
 				delete(a.pubNotes, in.ID)
@@ -589,30 +602,39 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "state", "create", "update", "resume", "device/revoke":
 		preferInt := action != "state"
 		a.mu.Lock()
-		preAuthGen := a.authGen
+		preAuthGen, preUser := a.authGen, a.user
+		fetched := time.Now()
 		a.mu.Unlock()
 		cleanIn := in
 		cleanIn.Lease = ""
 		cleanIn.BindPort = 0
 		data, code = a.forwardPortal(r.Context(), action, cleanIn, preferInt)
 		if action == "state" && code == 200 {
-			var stMeta struct {
-				InstanceID          string `json:"instanceId"`
-				AllowLegacyInstance bool   `json:"allowLegacyInstance"`
-			}
-			if json.Unmarshal(data, &stMeta) == nil {
+			// Do not let a malformed UI poll overwrite the instance used by
+			// subsequent manual approval saves.
+			if stMeta, services, valid := decodeStatusSnapshot(data, preUser); valid {
 				a.mu.Lock()
 				if a.authGen == preAuthGen {
+					a.observeProbeInventoryLocked(services, fetched)
 					a.instanceID = stMeta.InstanceID
 					a.allowLegacyInstance = stMeta.AllowLegacyInstance
 				}
 				a.mu.Unlock()
 			}
 		}
-		if action == "resume" && code == 200 {
+		if (action == "resume" || action == "update") && code == 200 {
 			a.mu.Lock()
 			if a.authGen == preAuthGen {
-				delete(a.pubNotes, in.ID)
+				delete(a.pendingClaims, in.ID)
+				if action == "update" {
+					a.forgetProbeLocked(in.ID)
+					if ap, ok := a.cfg.ApprovedPubs[in.ID]; ok && in.Port != 0 && ap.LocalPort != in.Port {
+						a.probes.blocked[in.ID] = true
+					}
+				}
+				if action == "resume" {
+					delete(a.pubNotes, in.ID)
+				}
 			}
 			a.mu.Unlock()
 			a.notifySummary()

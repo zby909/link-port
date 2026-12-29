@@ -13,11 +13,48 @@ import (
 	"linkport/internal/tunnel"
 )
 
-func (a *App) startVisitor(ctx context.Context, in contract.Input, userInitiated bool) ([]byte, int) {
-	return a.startVisitorWithGen(ctx, in, userInitiated, nil, nil)
+// Desktop-only confirmation snapshot. The Portal receives only the service ID.
+type visitorTarget struct {
+	Owner    string  `json:"expectedOwner"`
+	Port     int     `json:"expectedPort"`
+	Protocol string  `json:"expectedProtocol"`
+	Revision *uint64 `json:"expectedControlRevision"`
 }
 
-func (a *App) startVisitorWithGen(ctx context.Context, in contract.Input, userInitiated bool, expectAuthGen *uint64, expectSvcGen *uint64) ([]byte, int) {
+func (t visitorTarget) matches(s contract.Service) bool {
+	return t.Owner == s.Owner && t.Port == s.Port && t.Protocol == s.Protocol &&
+		(t.Revision == nil || *t.Revision == s.ControlRevision)
+}
+
+func validVisitorTarget(svc contract.Service) bool {
+	return svc.Valid() && svc.Owner != "" && svc.EffectiveProtocol() == contract.ProtocolTCP
+}
+
+// Stop/resume can change ControlRevision without changing the approved TCP endpoint.
+func (av ApprovedVisitor) matchesTarget(svc contract.Service) bool {
+	return av.ServiceID == svc.ID && av.Owner != "" && av.TargetPort > 0 && av.Protocol == contract.ProtocolTCP &&
+		svc.Owner == av.Owner && svc.Port == av.TargetPort && svc.EffectiveProtocol() == contract.ProtocolTCP
+}
+
+func (a *App) visitorApprovalLocked(svc contract.Service, bindPort int) ApprovedVisitor {
+	return ApprovedVisitor{
+		ServiceID: svc.ID, Alias: svc.Alias, Account: a.user, Portal: a.portal, InstanceID: a.instanceID,
+		Owner: svc.Owner, TargetPort: svc.Port, Protocol: svc.EffectiveProtocol(), BindPort: bindPort,
+	}
+}
+
+func visitorTargetChanged() runtimeNote {
+	return runtimeNote{Phase: "待重新确认", Error: "远端 TCP 目标已变更或尚未确认，请刷新后重新确认所有者、端口和协议", Code: contract.CodeConfigChanged, NeedsOK: true}
+}
+
+func (a *App) startVisitor(ctx context.Context, in contract.Input, userInitiated bool) ([]byte, int) {
+	return a.startVisitorWithGen(ctx, in, userInitiated, nil, nil, nil)
+}
+
+func (a *App) startVisitorWithGen(ctx context.Context, in contract.Input, userInitiated bool, expectAuthGen, expectSvcGen *uint64, expected *visitorTarget) ([]byte, int) {
+	if ctx.Err() != nil {
+		return rejected("接入已取消")
+	}
 	if in.ID == "" {
 		return rejected("请选择要接入的在线 TCP 服务")
 	}
@@ -51,6 +88,9 @@ func (a *App) startVisitorWithGen(ctx context.Context, in contract.Input, userIn
 	if userInitiated {
 		a.paused = false
 		a.svcGen[in.ID]++
+		a.forgetProbeLocked(in.ID)
+		a.wakeProbesLocked()
+		delete(a.pendingClaims, in.ID)
 		// Do NOT clear suppressedVis here: a manual temporary connect (or a failed
 		// connect) must bypass suppression for this call only, without reactivating
 		// a stale fixed-port ApprovedVisitor left behind by a prior save failure.
@@ -68,6 +108,7 @@ func (a *App) startVisitorWithGen(ctx context.Context, in contract.Input, userIn
 			return rejected("远程 TCP 映射已移出当前账号自动恢复清单")
 		}
 	}
+	approval := a.cfg.ApprovedVisitors[in.ID]
 	startPauseGen := a.pauseGen
 	startSvcGen := a.svcGen[in.ID]
 	startAppGen := a.visApproveGen[in.ID]
@@ -77,12 +118,18 @@ func (a *App) startVisitorWithGen(ctx context.Context, in contract.Input, userIn
 	}
 	a.jobSeq++
 	jobGen := a.jobSeq
+	ctx, cancel := context.WithCancel(context.Background())
+	a.startingVisCancels[in.ID] = cancel
 	a.startingVisPorts[in.ID] = in.BindPort
 	a.visNotes[in.ID] = runtimeNote{Phase: "正在申请 TCP 接入", RetryCount: prevRetry}
 	a.mu.Unlock()
 
 	defer func() {
 		a.mu.Lock()
+		if _, starting := a.startingVisCancels[in.ID]; starting {
+			cancel()
+			delete(a.startingVisCancels, in.ID)
+		}
 		delete(a.startingVisPorts, in.ID)
 		a.mu.Unlock()
 	}()
@@ -126,7 +173,7 @@ func (a *App) startVisitorWithGen(ctx context.Context, in contract.Input, userIn
 	if code != 200 {
 		ae := parseAPIError(data)
 		a.mu.Lock()
-		if a.authGen == authGen {
+		if a.authGen == authGen && a.pauseGen == startPauseGen && a.svcGen[in.ID] == startSvcGen && ctx.Err() == nil {
 			a.visNotes[in.ID] = runtimeNote{Phase: "接入失败", Error: ae.Error, Code: ae.Code, RetryCount: prevRetry}
 		}
 		a.mu.Unlock()
@@ -135,12 +182,30 @@ func (a *App) startVisitorWithGen(ctx context.Context, in contract.Input, userIn
 	}
 
 	var vg contract.VisitorGrant
-	if json.Unmarshal(data, &vg) != nil || vg.GrantID == "" || vg.FRPToken == "" || vg.SecretKey == "" {
+	grantErr := json.Unmarshal(data, &vg)
+	if grantErr != nil || vg.GrantID == "" || vg.Service.ID != in.ID || !validVisitorTarget(vg.Service) ||
+		(expected != nil && !expected.matches(vg.Service)) || (!userInitiated && !approval.matchesTarget(vg.Service)) {
+		a.disconnectVisitorAsync(client, vg.GrantID)
+		note := visitorTargetChanged()
+		a.mu.Lock()
+		if a.authGen == authGen && a.pauseGen == startPauseGen && a.svcGen[in.ID] == startSvcGen && a.visApproveGen[in.ID] == startAppGen {
+			a.visNotes[in.ID] = note
+		}
+		a.mu.Unlock()
+		a.notifySummary()
+		return rejectedCode(409, note.Code, note.Error)
+	}
+	if vg.FRPToken == "" || vg.SecretKey == "" {
+		a.disconnectVisitorAsync(client, vg.GrantID)
 		return rejected("服务端返回的 TCP 接入授权无效")
 	}
 
+	// Approval can be cancelled or replaced while connect or FRP is in flight.
+	staleApproval := func() bool {
+		return !userInitiated && (a.visApproveGen[in.ID] != startAppGen || !a.isApprovedVisitorLocked(in.ID, in.BindPort) || a.cfg.ApprovedVisitors[in.ID] != approval)
+	}
 	a.mu.Lock()
-	if a.shuttingDown || a.paused || a.authGen != authGen || a.pauseGen != startPauseGen || a.svcGen[in.ID] != startSvcGen || (!userInitiated && !a.isApprovedVisitorLocked(in.ID, in.BindPort)) {
+	if a.shuttingDown || a.paused || a.authGen != authGen || a.pauseGen != startPauseGen || a.svcGen[in.ID] != startSvcGen || staleApproval() {
 		a.mu.Unlock()
 		a.disconnectVisitorAsync(client, vg.GrantID)
 		return rejected("会话或状态已变化")
@@ -152,7 +217,6 @@ func (a *App) startVisitorWithGen(ctx context.Context, in contract.Input, userIn
 		a.stopVisJob(oldVis, client, true)
 	}
 
-	hbCtx, hbCancel := context.WithCancel(context.Background())
 	job := &visJob{
 		service:   vg.Service,
 		gen:       jobGen,
@@ -160,10 +224,11 @@ func (a *App) startVisitorWithGen(ctx context.Context, in contract.Input, userIn
 		grantID:   vg.GrantID,
 		token:     vg.FRPToken,
 		startedAt: time.Now(),
-		cancel:    hbCancel,
+		cancel:    cancel,
 	}
 
 	h, err := tunnel.StartVisitor(tunnel.VisitorOptions{
+		Context:    ctx,
 		PortalURL:  a.portal,
 		GrantID:    vg.GrantID,
 		ServiceID:  vg.Service.ID,
@@ -176,6 +241,9 @@ func (a *App) startVisitorWithGen(ctx context.Context, in contract.Input, userIn
 		CheckPort: func(actualPort int) error {
 			a.mu.Lock()
 			defer a.mu.Unlock()
+			if ctx.Err() != nil {
+				return errors.New("TCP 映射已取消")
+			}
 			if err := a.checkPortConflictLocked(actualPort, "vis", in.ID); err != nil {
 				return err
 			}
@@ -205,10 +273,9 @@ func (a *App) startVisitorWithGen(ctx context.Context, in contract.Input, userIn
 		},
 	})
 	if err != nil {
-		hbCancel()
 		a.disconnectVisitorAsync(client, vg.GrantID)
 		a.mu.Lock()
-		if a.authGen == authGen {
+		if a.authGen == authGen && a.pauseGen == startPauseGen && a.svcGen[in.ID] == startSvcGen {
 			a.visNotes[in.ID] = runtimeNote{Phase: "映射失败", Error: err.Error(), RetryCount: prevRetry}
 		}
 		a.mu.Unlock()
@@ -224,11 +291,12 @@ func (a *App) startVisitorWithGen(ctx context.Context, in contract.Input, userIn
 	if _, portStr, ok := strings.Cut(st.BindAddr, ":"); ok {
 		_, _ = fmt.Sscanf(portStr, "%d", &job.bindPort)
 	}
-	if a.shuttingDown || a.paused || a.authGen != authGen || a.pauseGen != startPauseGen || a.svcGen[in.ID] != startSvcGen || (!userInitiated && !a.isApprovedVisitorLocked(in.ID, in.BindPort)) {
+	if ctx.Err() != nil || !h.Status().Running || a.shuttingDown || a.paused || a.authGen != authGen || a.pauseGen != startPauseGen || a.svcGen[in.ID] != startSvcGen || staleApproval() {
 		a.mu.Unlock()
 		a.stopVisJob(job, client, true)
 		return rejected("会话或状态已变化")
 	}
+	delete(a.startingVisCancels, in.ID) // job now owns cancel
 	a.visitors[in.ID] = job
 	delete(a.visNotes, in.ID)
 	// Fixed port visitors can opt in to auto-restore; port=0 ephemeral maps are never auto-restored.
@@ -238,20 +306,13 @@ func (a *App) startVisitorWithGen(ctx context.Context, in contract.Input, userIn
 			wantAuto = *in.AutoStart
 		}
 		if wantAuto && a.visApproveGen[in.ID] == startAppGen {
-			av := ApprovedVisitor{
-				ServiceID:  in.ID,
-				Alias:      vg.Service.Alias,
-				Portal:     a.portal,
-				Account:    a.user,
-				InstanceID: a.instanceID,
-				BindPort:   in.BindPort,
-			}
+			av := a.visitorApprovalLocked(vg.Service, in.BindPort)
 			saveApproval = &av
 		}
 	}
 	if !a.wgWaiting {
 		a.wg.Add(1)
-		go a.keepVisitorAlive(hbCtx, job)
+		go a.keepVisitorAlive(ctx, job)
 	}
 	a.mu.Unlock()
 
@@ -297,9 +358,7 @@ func (a *App) startVisitorWithGen(ctx context.Context, in contract.Input, userIn
 }
 
 func (a *App) onVisFinished(job *visJob, client *http.Client) {
-	if job.cancel != nil {
-		job.cancel()
-	}
+	// A failed startup still owns its context until it reports the error.
 	a.mu.Lock()
 	isCurrent := a.visitors[job.service.ID] == job
 	if isCurrent {
@@ -312,68 +371,45 @@ func (a *App) onVisFinished(job *visJob, client *http.Client) {
 	a.notifySummary()
 }
 
-// sendVisitorHeartbeat posts a single visitor-heartbeat while honoring the
-// in-flight password cookie-rotation barrier, terminal auth revocations, and
-// singleflight device session recovery. Used by both keepVisitorAlive and
-// post-recovery checks in supervisor.go.
-func (a *App) sendVisitorHeartbeat(ctx context.Context, job *visJob) (body []byte, code int, stopped bool) {
+func (a *App) checkVisitorHeartbeat(ctx context.Context, job *visJob, verify bool) bool {
+	if !job.heartbeat.enter(ctx) {
+		return false
+	}
+	defer job.heartbeat.leave()
+	id := job.service.ID
 	a.mu.Lock()
-	cs := a.captureClientLocked(false)
-	client, curGen := cs.client, cs.authGen
-	hasDev := a.hasDevice
+	current := a.authGen == job.authGen && a.visitors[id] == job
 	a.mu.Unlock()
-	if curGen != job.authGen || client == nil {
-		a.stopVisJob(job, client, false)
-		return nil, 0, true
+	if !current {
+		return true
 	}
-	hbCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	body, code = a.postWithClient(hbCtx, client, "visitor-heartbeat", contract.Input{ID: job.grantID, Lease: job.token})
-	cancel()
-	if code == 401 {
-		ae := parseAPIError(body)
-		if isTerminalAuthCode(ae.Code) {
-			a.revokeLocalAuthGen(job.authGen, ae.Code, ae.Error)
-			return body, code, true
-		}
-		if ae.Code == "" || ae.Code == contract.CodeSessionExpired {
-			rotated, canceled := a.waitAndCheckRotatedClient(ctx, curGen, client, cs.usedInteractive, cs.cookieGen)
-			if canceled {
-				return nil, 0, true
-			}
-			if rotated != nil {
-				client = rotated
-				hbCtxRot, cancelRot := context.WithTimeout(ctx, 8*time.Second)
-				body, code = a.postWithClient(hbCtxRot, client, "visitor-heartbeat", contract.Input{ID: job.grantID, Lease: job.token})
-				cancelRot()
-				ae = parseAPIError(body)
-				if code == 401 && isTerminalAuthCode(ae.Code) {
-					a.revokeLocalAuthGen(job.authGen, ae.Code, ae.Error)
-					return body, code, true
-				}
-			}
-		}
-		if code == 401 && hasDev && (ae.Code == "" || ae.Code == contract.CodeSessionExpired) {
-			if err := a.EnsureAuthenticated(ctx); err == nil {
-				a.mu.Lock()
-				client, curGen = a.activeClientLocked(false)
-				a.mu.Unlock()
-				if curGen != job.authGen || client == nil {
-					a.stopVisJob(job, nil, false)
-					return nil, 0, true
-				}
-				hbCtx2, cancel2 := context.WithTimeout(ctx, 8*time.Second)
-				body, code = a.postWithClient(hbCtx2, client, "visitor-heartbeat", contract.Input{ID: job.grantID, Lease: job.token})
-				cancel2()
-				if code == 401 {
-					if ae2 := parseAPIError(body); isTerminalAuthCode(ae2.Code) {
-						a.revokeLocalAuthGen(job.authGen, ae2.Code, ae2.Error)
-						return body, code, true
-					}
-				}
-			}
-		}
+	body, code := a.jobHeartbeat(ctx, job.authGen, "visitor-heartbeat", contract.Input{ID: job.grantID, Lease: job.token})
+	if ctx.Err() != nil {
+		return false
 	}
-	return body, code, false
+	broken := verify && code == 200 && job.handle != nil && !job.handle.Status().Online && time.Now().Round(0).Sub(job.startedAt.Round(0)) >= startupGrace
+	if !broken && !heartbeatRejected(code) {
+		return false
+	}
+	var ae apiError
+	if !broken {
+		ae = parseAPIError(body)
+	}
+	a.mu.Lock()
+	if a.authGen != job.authGen || a.visitors[id] != job {
+		a.mu.Unlock()
+		return true
+	}
+	delete(a.visitors, id)
+	a.visNotes[id] = runtimeNote{Phase: "映射已断开", Error: ae.Error, Code: ae.Code}
+	client, _ := a.activeClientLocked(false)
+	a.mu.Unlock()
+	a.stopVisJob(job, client, broken)
+	a.notifySummary()
+	if !verify {
+		a.TriggerReconcile()
+	}
+	return true
 }
 
 func (a *App) keepVisitorAlive(ctx context.Context, job *visJob) {
@@ -385,29 +421,7 @@ func (a *App) keepVisitorAlive(ctx context.Context, job *visJob) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if job.handle.Done() {
-				return
-			}
-			body, code, stopped := a.sendVisitorHeartbeat(ctx, job)
-			if stopped {
-				return
-			}
-			if code == 401 || code == 403 || code == 404 || code == 410 {
-				ae := parseAPIError(body)
-				a.mu.Lock()
-				stillOwner := a.authGen == job.authGen && (a.visitors[job.service.ID] == job || a.visitors[job.service.ID] == nil)
-				if a.visitors[job.service.ID] == job {
-					delete(a.visitors, job.service.ID)
-				}
-				if stillOwner {
-					a.visNotes[job.service.ID] = runtimeNote{Phase: "映射已断开", Error: ae.Error, Code: ae.Code}
-				}
-				a.mu.Unlock()
-				a.stopVisJob(job, nil, false)
-				a.notifySummary()
-				if stillOwner && (ae.Code == contract.CodeLeaseExpired || ae.Code == contract.CodeTargetOffline) {
-					a.TriggerReconcile()
-				}
+			if job.handle.Done() || a.checkVisitorHeartbeat(ctx, job, false) {
 				return
 			}
 		}

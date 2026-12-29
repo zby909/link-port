@@ -69,14 +69,19 @@ func envWithLCAllC(base []string) []string {
 }
 
 // NewStore returns a macOS Keychain current-user credential store scoped to path.
-// If path is empty or /usr/bin/security is unavailable, it falls back to memory-only storage.
+// Only an explicitly empty path selects memory-only storage.
 func NewStore(path string) Store {
 	if path == "" {
 		return memoryOnlyStore{}
 	}
-	info, err := os.Stat(securityBinaryPath)
-	if err != nil || info.IsDir() {
-		return memoryOnlyStore{}
+	if _, err := exec.LookPath(securityBinaryPath); err != nil {
+		return unavailableStore{cause: err}
+	}
+	// Check invocation as well as execute permissions without accessing any keychain.
+	ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
+	defer cancel()
+	if err := exec.CommandContext(ctx, securityBinaryPath, "help").Run(); err != nil {
+		return unavailableStore{cause: err}
 	}
 	return newKeychainStore(path, execSecurityRunner{})
 }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
 type ApprovedPub struct {
@@ -30,6 +31,9 @@ type ApprovedVisitor struct {
 	Portal     string `json:"portal"`
 	Account    string `json:"account"`
 	InstanceID string `json:"instanceId,omitempty"`
+	Owner      string `json:"owner,omitempty"`
+	TargetPort int    `json:"targetPort,omitempty"`
+	Protocol   string `json:"protocol,omitempty"`
 	BindPort   int    `json:"bindPort"` // Fixed port > 0 only for auto-restore
 }
 
@@ -60,16 +64,49 @@ func defaultConfig() Config {
 }
 
 func loadConfig(path string) Config {
+	cfg, err := loadConfigStrict(path)
+	if err != nil {
+		return defaultConfig()
+	}
+	return cfg
+}
+
+func loadConfigStrict(path string) (Config, error) {
 	cfg := defaultConfig()
 	if path == "" {
-		return cfg
+		return cfg, nil
 	}
-	b, err := os.ReadFile(path)
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return cfg, nil
+	}
 	if err != nil {
-		return cfg
+		return Config{}, err
 	}
-	if err := json.Unmarshal(b, &cfg); err != nil {
-		return defaultConfig()
+	if !info.Mode().IsRegular() {
+		return Config{}, errors.New("配置文件路径不是普通文件")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, err
+	}
+	// Version must be explicitly present. A missing optional portal is valid
+	// for legacy configs, but a malformed/empty explicit origin is not.
+	var parsed struct {
+		Config
+		Portal json.RawMessage `json:"portal"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return Config{}, err
+	}
+	if parsed.Version != 1 {
+		return Config{}, errors.New("配置文件版本无效")
+	}
+	cfg = parsed.Config
+	if parsed.Portal != nil {
+		if err := json.Unmarshal(parsed.Portal, &cfg.Portal); err != nil || strings.TrimSpace(cfg.Portal) == "" {
+			return Config{}, errors.New("配置文件中的控制台地址无效")
+		}
 	}
 	if cfg.ApprovedPubs == nil {
 		cfg.ApprovedPubs = map[string]ApprovedPub{}
@@ -77,8 +114,7 @@ func loadConfig(path string) Config {
 	if cfg.ApprovedVisitors == nil {
 		cfg.ApprovedVisitors = map[string]ApprovedVisitor{}
 	}
-	cfg.Version = 1
-	return cfg
+	return cfg, nil
 }
 
 var syncDirHook func(dir string) error
@@ -153,11 +189,18 @@ func saveConfig(path string, cfg Config) error {
 // LoadSavedPortal reads the previously configured portal origin from config.json
 // inside dataDir (if present).
 func LoadSavedPortal(dataDir string) string {
+	portal, _ := LoadSavedPortalStrict(dataDir)
+	return portal
+}
+
+// LoadSavedPortalStrict distinguishes an absent preference from an unreadable
+// config so startup never silently redirects credentials to another portal.
+func LoadSavedPortalStrict(dataDir string) (string, error) {
 	if dataDir == "" {
-		return ""
+		return "", nil
 	}
-	cfg := loadConfig(filepath.Join(dataDir, "config.json"))
-	return cfg.Portal
+	cfg, err := loadConfigStrict(filepath.Join(dataDir, "config.json"))
+	return cfg.Portal, err
 }
 
 // SavePreferredPortal persists an explicitly specified portal origin to
@@ -169,38 +212,9 @@ func SavePreferredPortal(dataDir, portal string) error {
 		return nil
 	}
 	cfgPath := filepath.Join(dataDir, "config.json")
-	cfg := defaultConfig()
-	info, lerr := os.Lstat(cfgPath)
-	if lerr != nil {
-		if !os.IsNotExist(lerr) {
-			return lerr
-		}
-	} else {
-		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
-			return errors.New("配置文件路径不是普通文件")
-		}
-		raw, err := os.ReadFile(cfgPath)
-		if err != nil {
-			return err
-		}
-		trimmed := bytes.TrimSpace(raw)
-		if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
-			return errors.New("配置文件顶层格式无效")
-		}
-		var parsed Config
-		if err := json.Unmarshal(trimmed, &parsed); err != nil {
-			return err
-		}
-		if parsed.Version != 1 {
-			return errors.New("配置文件版本无效")
-		}
-		if parsed.ApprovedPubs == nil {
-			parsed.ApprovedPubs = map[string]ApprovedPub{}
-		}
-		if parsed.ApprovedVisitors == nil {
-			parsed.ApprovedVisitors = map[string]ApprovedVisitor{}
-		}
-		cfg = parsed
+	cfg, err := loadConfigStrict(cfgPath)
+	if err != nil {
+		return err
 	}
 	if cfg.Portal == portal {
 		return nil
@@ -217,6 +231,10 @@ type credBlockState struct {
 }
 
 const maxBlockedCredIDs = 16
+
+func (s credBlockState) appliesTo(portal string) bool {
+	return s.PortalOrigin == "" || samePortalOrigin(s.PortalOrigin, portal)
+}
 
 func (s credBlockState) isBlocked(deviceID string) bool {
 	if deviceID == "" {
@@ -242,6 +260,14 @@ func (s *credBlockState) addBlocked(deviceID string) {
 		s.PendingClear = true
 		s.PortalOrigin = ""
 	}
+}
+
+func credMarkerExists(path string) bool {
+	if path == "" {
+		return false
+	}
+	_, err := os.Lstat(path)
+	return !os.IsNotExist(err)
 }
 
 // loadCredBlockState reads cred-state.json strictly fail-closed: only a missing
@@ -328,7 +354,7 @@ func mergeCredBlockState(path, portal, deviceID string, forcePendingClear bool) 
 		hasExisting := st.PendingClear || len(st.BlockedIDs) > 0
 		if !hasExisting {
 			st.PortalOrigin = portal
-		} else if st.PortalOrigin != "" && portal != "" && !samePortalOrigin(st.PortalOrigin, portal) {
+		} else if portal != "" && !st.appliesTo(portal) {
 			// Existing state belonged to another portal; widen to global scope.
 			st.PortalOrigin = ""
 		}

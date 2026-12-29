@@ -232,7 +232,14 @@ func TestDesktopRealServerRestartRecoveryAndAdminStop(t *testing.T) {
 
 	// 1. User activates account & logs in via desktop (binds persistent device!).
 	remember := true
-	callDesk("login", contract.Input{Name: "u@example.test", Password: pass, Code: inv.Code, RememberDevice: &remember}, 200, nil)
+	var login struct {
+		DeviceBound    bool
+		BindingWarning string
+	}
+	callDesk("login", contract.Input{Name: "u@example.test", Password: pass, Code: inv.Code, RememberDevice: &remember}, 200, &login)
+	if !login.DeviceBound || login.BindingWarning != "" {
+		t.Fatalf("expected a bound device, got %+v", login)
+	}
 	if _, err := credStore.Load(); err != nil {
 		t.Fatalf("expected device credential persisted on login: %v", err)
 	}

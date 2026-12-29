@@ -46,7 +46,7 @@ func (s *Server) AuthorizeLogin(user, token, clientAddr string) (string, bool, s
 }
 
 // AuthorizeNewProxy implements tunnel.Authorizer for frps OpNewProxy.
-func (s *Server) AuthorizeNewProxy(user, token, proxyName, proxyType string, customDomains []string, hostRewrite, secretKey string, allowUsers []string, clientAddr string) (bool, string) {
+func (s *Server) AuthorizeNewProxy(user, token, proxyName, proxyType string, customDomains []string, hostRewrite, secretKey string, allowUsers []string, clientAddr string, supportsProxyError bool) (bool, string) {
 	if user == "" || token == "" {
 		return false, "missing credentials"
 	}
@@ -90,6 +90,7 @@ func (s *Server) AuthorizeNewProxy(user, token, proxyName, proxyType string, cus
 		default:
 			return false, "unsupported protocol"
 		}
+		l.SupportsProxyError = proxyType == contract.ProtocolHTTP && supportsProxyError
 		l.Online = true
 		l.Updated = now
 		l.ConnGen++
@@ -112,6 +113,7 @@ func (s *Server) OnCloseProxy(user, token, proxyName, clientAddr string) {
 				return
 			}
 			l.Online = false
+			l.SupportsProxyError = false
 			s.leases[id] = l
 			return
 		}

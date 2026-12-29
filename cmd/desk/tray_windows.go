@@ -494,8 +494,9 @@ func (t *winTray) showContextMenu() {
 	t.mu.Unlock()
 
 	autoOn := false
+	var autoErr error
 	if t.autostart != nil && t.autostart.Supported() {
-		autoOn, _ = t.autostart.Enabled()
+		autoOn, autoErr = t.autostart.Enabled()
 	}
 
 	appendMenuItem(menu, mfString|mfGrayed, 0, "LinkPort "+contract.Version+" · "+s.Headline)
@@ -561,11 +562,15 @@ func (t *winTray) showContextMenu() {
 			go t.app.PauseAll()
 		}
 	case cmdAutostart:
-		if t.autostart != nil && t.autostart.Supported() {
-			go func(next bool) {
-				_ = t.autostart.SetEnabled(next)
-			}(!autoOn)
+		if autoErr != nil {
+			showMessageBox("LinkPort 开机自启", "读取开机自启状态失败："+autoErr.Error(), mbOK|mbIconWarning)
+			break
 		}
+		go func() {
+			if err := t.app.SetLaunchOnStartup(!autoOn); err != nil {
+				showMessageBox("LinkPort 开机自启", err.Error(), mbOK|mbIconWarning)
+			}
+		}()
 	case cmdOpenLogs:
 		if dir := t.app.LogDir(); dir != "" {
 			go openShellTarget(dir)
@@ -573,7 +578,13 @@ func (t *winTray) showContextMenu() {
 	case cmdCheckUpdate:
 		go t.handleCheckUpdate()
 	case cmdLogout:
-		go t.app.Logout(t.ctx)
+		if showMessageBox("LinkPort 退出登录", "退出登录将停止全部隧道并解绑本机设备，确认继续？", mbYesNo|mbIconWarning) == idYes {
+			go func() {
+				if warning := t.app.Logout(t.ctx).Warning(); warning != "" {
+					showMessageBox("LinkPort 退出登录", warning, mbOK|mbIconWarning)
+				}
+			}()
+		}
 	case cmdExit:
 		_, _, _ = procPostQuitMessage.Call(0)
 	}
@@ -617,7 +628,7 @@ func (t *winTray) handleCheckUpdate() {
 	}
 
 	sizeMB := float64(st.Size) / (1024 * 1024)
-	prompt := fmt.Sprintf("发现新版本 %s（当前 %s，约 %.1f MB）。\n\n是否立即下载、校验 SHA-256 并自动重启更新？\n更新期间隧道会短暂断开数秒，重启后自动恢复。", st.LatestVersion, st.CurrentVersion, sizeMB)
+	prompt := fmt.Sprintf("发现新版本 %s（当前 %s，约 %.1f MB）。\n\n是否立即下载、校验 SHA-256 并自动重启更新？\n更新期间隧道会断开。重启后仅已绑定设备且启用后台自启的隧道会自动恢复，临时登录和临时映射需手动重连。", st.LatestVersion, st.CurrentVersion, sizeMB)
 	if showMessageBox("LinkPort 发现新版本", prompt, mbYesNo|mbIconInfo) != idYes || ctx.Err() != nil {
 		return
 	}

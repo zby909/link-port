@@ -485,6 +485,60 @@ dialog h2 {
     600 22px/1.3 "Noto Serif CJK SC",
     serif;
   margin: 0;
+  overflow-wrap: anywhere;
+}
+#qrView {
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+#qrTitle {
+  margin: 12px 0 0;
+  font-size: 17px;
+}
+#qrBox {
+  width: min(100%, 284px);
+  aspect-ratio: 1;
+  margin: 16px auto;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: white;
+}
+#qrBox svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+#qrUrl {
+  padding: 10px;
+  user-select: all;
+}
+#diagnoseView {
+  overflow-wrap: anywhere;
+}
+#diagnoseResult {
+  margin: 18px 0;
+}
+#diagnoseResult ol {
+  margin: 0;
+  padding-inline-start: 1.6em;
+}
+#diagnoseResult li::marker {
+  color: var(--pine);
+  font-weight: 600;
+}
+#diagnoseResult li + li {
+  border-top: 1px solid var(--line);
+  margin-top: 10px;
+  padding-top: 10px;
+}
+#diagnoseResult .note {
+  margin-top: 3px;
+  white-space: pre-line;
+}
+#diagnoseView .actions button {
+  flex: 1 1 auto;
+  min-height: 42px;
 }
 code {
   letter-spacing: 0;
@@ -605,5 +659,18 @@ dialog #toast {
     max-height: 88svh;
     overflow: auto;
     padding: 20px;
+  }
+}
+@media (max-width: 420px) {
+  #qrBox {
+    width: min(100%, 248px);
+    margin: 12px auto;
+    padding: 8px;
+  }
+  #copyQrUrl {
+    margin-top: 14px;
+  }
+  #diagnoseView .actions button {
+    flex-basis: 100%;
   }
 }

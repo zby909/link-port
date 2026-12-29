@@ -36,7 +36,7 @@ func (s *Server) handleClaimLocked(sid, name string, me contract.User, sess sess
 		// Idempotent retry for the same device + requestId when a prior claim response was lost.
 		if sess.DeviceID != "" && l.DeviceID == sess.DeviceID && l.AuthEpoch == sess.AuthEpoch && in.RequestID != "" && l.RequestID == in.RequestID {
 			res.payload = contract.Grant{
-				Service:         s.serviceViewLocked(service, now),
+				Service:         s.serviceViewForLocked(service, now, name, false),
 				LeaseID:         l.ID,
 				Lease:           l.Token,
 				FRPUser:         l.FRPUser,
@@ -70,6 +70,8 @@ func (s *Server) handleClaimLocked(sid, name string, me contract.User, sess sess
 			allowUsers = []string{"vis-" + service.ID + "-" + me.Handle}
 		}
 	}
+	// Proxy error markers are untrusted until the HTTP publisher registers
+	// its capability on this lease. Never inherit it from the previous lease.
 	newLease := lease{
 		ID:         random(8),
 		Owner:      name,
@@ -99,6 +101,11 @@ func (s *Server) handleClaimLocked(sid, name string, me contract.User, sess sess
 	}
 	svcView := s.serviceViewLocked(service, now)
 	svcView.Active = true
+	// The new owner's lease is installed by the commit hook after building the response.
+	if newLease.DeviceID != "" {
+		svcView.PublisherDeviceID = newLease.DeviceID
+		svcView.PublisherDeviceName = s.db.Devices[newLease.DeviceID].Name
+	}
 	svcView.Updated = now
 	res.payload = contract.Grant{
 		Service:         svcView,
@@ -187,7 +194,7 @@ func (s *Server) handleConnectLocked(sid, name string, admin bool, sess session,
 	}
 	s.visitors[vg.GrantID] = vg
 	res.payload = contract.VisitorGrant{
-		Service:    s.serviceViewLocked(service, now),
+		Service:    s.serviceViewForLocked(service, now, name, admin),
 		GrantID:    vg.GrantID,
 		FRPUser:    vg.FRPUser,
 		FRPToken:   vg.FRPToken,

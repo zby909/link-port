@@ -38,7 +38,10 @@ func resolvePortalURL(dataDir, customPortal, envPortal, fallbackPortal string) (
 		target = strings.TrimSpace(envPortal)
 	}
 	if target == "" {
-		target = strings.TrimSpace(desktop.LoadSavedPortal(dataDir))
+		target, err = desktop.LoadSavedPortalStrict(dataDir)
+		if err != nil {
+			return "", false, fmt.Errorf("读取 config.json 失败，已停止启动以免连接到错误的控制台：%w", err)
+		}
 	}
 	if target == "" {
 		target = fallbackPortal
@@ -48,6 +51,20 @@ func resolvePortalURL(dataDir, customPortal, envPortal, fallbackPortal string) (
 		return "", explicitVal != "", err
 	}
 	return norm, explicitVal != "", nil
+}
+
+func refreshAutostartPortal(auto desktop.AutostartController) error {
+	if auto == nil || !auto.Supported() {
+		return nil
+	}
+	enabled, err := auto.Enabled()
+	if err != nil {
+		return fmt.Errorf("读取开机自启状态失败：%w", err)
+	}
+	if enabled {
+		return auto.SetEnabled(true)
+	}
+	return nil
 }
 
 func envWithVar(base []string, key, value string) []string {
@@ -114,7 +131,8 @@ func main() {
 	flag.Parse()
 
 	dataDir := desktop.DefaultDataDir()
-	normalizedPortal, explicitPortal, err := resolvePortalURL(dataDir, customPortal, os.Getenv("LINKPORT_PORTAL"), portalURL)
+	envPortal := strings.TrimSpace(os.Getenv("LINKPORT_PORTAL"))
+	normalizedPortal, explicitPortal, err := resolvePortalURL(dataDir, customPortal, envPortal, portalURL)
 	if err != nil {
 		failStartup("LinkPort 启动失败", err.Error())
 	}
@@ -133,9 +151,19 @@ func main() {
 	}
 	defer inst.Close()
 
+	// A one-run environment override must not become a persistent -portal
+	// argument, even if the user enables login startup during this run.
+	startupPortal := normalizedPortal
+	if !explicitPortal && envPortal != "" {
+		startupPortal = ""
+	}
+	autostart := newAutostart(startupPortal)
 	if explicitPortal {
 		if err := desktop.SavePreferredPortal(dataDir, normalizedPortal); err != nil {
 			failStartup("LinkPort 启动失败", "无法保存指定的控制台地址（"+err.Error()+"），为防止下次启动回退到默认地址已中止启动")
+		}
+		if err := refreshAutostartPortal(autostart); err != nil {
+			fmt.Fprintf(os.Stderr, "警告：开机自启地址同步失败，下次登录系统时可能仍连接旧控制台，请重新设置开机自启（%v）\n", err)
 		}
 	}
 
@@ -149,7 +177,6 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	autostart := newAutostart(normalizedPortal)
 	app := desktop.NewApp(desktop.Options{
 		PortalURL:       normalizedPortal,
 		DataDir:         dataDir,

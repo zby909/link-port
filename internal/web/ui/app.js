@@ -25,6 +25,8 @@ let status = null,
   reloadQueued = false,
   editingService = null,
   connectingService = null,
+  diagnosis = null,
+  qrAddress = "",
   pendingReauthAction = null,
   updatePollTimer = null,
   updatePollActive = false,
@@ -32,6 +34,7 @@ let status = null,
   authEpoch = 0,
   dialogEpoch = 0,
   disposed = false,
+  logoutSecret = null,
   toastIsSecret = false;
 
 const dialog = $("dialog");
@@ -85,12 +88,16 @@ function stopUpdatePoll() {
 }
 
 function disposeUI(text) {
+  if (disposed) return;
   disposed = true;
+  status = editingService = pendingReauthAction = null;
+  localState = {};
   authEpoch++;
   dialogEpoch++;
   clearInterval(timer);
   stopUpdatePoll();
   clearToast();
+  clearServiceViews();
   if (dialog && dialog.open) dialog.close();
   document.body.textContent = text;
 }
@@ -113,12 +120,24 @@ async function rawFetch(path, body = {}, extraHeaders = {}) {
 
 async function api(path, body = {}) {
   const reqEpoch = authEpoch;
+  const reqSecret = deskSecret;
   const { response, data } = await rawFetch(
     path,
     body,
-    desktop ? { "X-Desk": deskSecret } : {},
+    desktop ? { "X-Desk": reqSecret } : {},
   );
   if (!response.ok) {
+    // Logout invalidates the old token before its replacement arrives. A
+    // delayed poll from that generation must not close the rotating tab.
+    if (
+      desktop && !disposed && response.status === 403 &&
+      data.code === "DESK_SESSION_EXPIRED" && reqSecret === deskSecret &&
+      (reqSecret !== logoutSecret || path === "logout")
+    ) {
+      deskSecret = "";
+      disposeUI("当前控制台标签页会话已失效，请从任务栏托盘或终端重新打开 LinkPort 控制台。");
+      sessionStorage.removeItem("lp_desk");
+    }
     if (
       !disposed &&
       reqEpoch === authEpoch &&
@@ -244,6 +263,7 @@ function signedOut() {
   authEpoch++;
   sawRestarting = false;
   stopUpdatePoll();
+  clearServiceViews();
   if (toastIsSecret) clearToast();
   if (dialog.open) dialog.close();
   $("issuedCode").textContent = "";
@@ -289,11 +309,11 @@ function form(id, submit) {
     resetPasswordToggles($(id));
     try {
       await submit(payload);
-      $(id).reset();
+      if (!disposed) $(id).reset();
     } catch (err) {
       message(err.message);
     } finally {
-      resetPasswordToggles($(id));
+      if (!disposed) resetPasswordToggles($(id));
       if (button) button.disabled = false;
     }
   };
@@ -307,8 +327,9 @@ form("auth", async (input) => {
     input.rememberDevice = $("rememberDevice").checked;
   }
   const epoch = authEpoch;
-  await api("login", input);
+  const login = await api("login", input);
   if (disposed || epoch !== authEpoch) return;
+  if (desktop && login.bindingWarning) message(login.bindingWarning);
   if (ssoHost) {
     location.replace(
       "/auth/bridge?host=" +
@@ -367,9 +388,16 @@ $("changePwd").onclick = () => {
 };
 
 $("logout").onclick = async () => {
+  if (disposed || logoutSecret !== null) return;
   try {
     if (desktop && localState.deviceBound) {
       if (!confirm("退出登录将停止全部隧道并解绑本机后台挂机设备，确认继续？")) return;
+    }
+    clearServiceViews(true);
+    if (desktop) {
+      logoutSecret = deskSecret;
+      authEpoch++;
+      stopUpdatePoll();
     }
     const res = await api("logout");
     if (desktop && res && res.token) {
@@ -377,17 +405,21 @@ $("logout").onclick = async () => {
       sessionStorage.setItem("lp_desk", deskSecret);
     }
     if (desktop) {
+      localState = {};
       try {
         localState = await api("local");
       } catch {
         // ignore
       }
     }
+    if (disposed) return;
     signedOut();
     tabAuth(false);
     if (res && res.warning) message(res.warning);
   } catch (e) {
     message(e.message);
+  } finally {
+    logoutSecret = null;
   }
 };
 
@@ -443,7 +475,7 @@ $("launchOnStartup").onchange = async () => {
         : "已开启 Windows 开机自动启动（静默进托盘）";
     message(checked ? autoOnMsg : "已关闭开机自动启动");
   } catch (e) {
-    $("launchOnStartup").checked = !checked;
+    if (!disposed) $("launchOnStartup").checked = !checked;
     message(e.message);
   }
 };
@@ -531,7 +563,7 @@ async function beginUpdateInstall(u) {
         "（当前 " +
         u.currentVersion +
         sizeText +
-        "）。\n\n是否立即下载、校验 SHA-256 并自动重启更新？更新期间隧道会短暂断开数秒，重启后自动恢复。",
+        "）。\n\n是否立即下载、校验 SHA-256 并自动重启更新？更新期间隧道会断开。重启后仅已绑定设备且启用后台自启的隧道会自动恢复，临时登录和临时映射需手动重连。",
     )
   ) {
     renderDeskBar();
@@ -616,15 +648,26 @@ function button(parent, name, action, cls = "minor") {
   return b;
 }
 
+function badgeElement(b) {
+  return element("span", b.text, "tag" + (b.cls ? " " + b.cls : ""));
+}
+
+function targetBadge(state) {
+  switch (state) {
+    case "reachable": return { text: "端口可达" };
+    case "refused": return { text: "端口未监听", cls: "warn" };
+    case "unreachable": return { text: "目标暂不可达", cls: "warn" };
+    case "checking": return { text: "检测中", cls: "idle" };
+  }
+}
+
 function row(parent, title, subtitle, badges) {
   const box = element("div", "", "row"),
     info = element("div", ""),
     head = element("div", "", "row-head"),
     buttons = element("div", "", "actions");
   head.append(element("strong", title));
-  for (const b of badges || []) {
-    head.append(element("span", b.text, "tag" + (b.cls ? " " + b.cls : "")));
-  }
+  for (const b of badges || []) head.append(badgeElement(b));
   info.append(head, element("div", subtitle, "note"));
   box.append(info, buttons);
   parent.append(box);
@@ -662,6 +705,159 @@ function formatTime(unixSec) {
   if (!unixSec) return "-";
   return new Date(unixSec * 1000).toLocaleString("zh-CN", { hour12: false });
 }
+
+function renderDiagnosis(d) {
+  const steps = element("ol", "");
+  function step(title, detail, badge) {
+    const item = element("li", "");
+    const head = element("div", "", "row-head");
+    head.append(element("strong", title));
+    if (badge) head.append(badgeElement(badge));
+    item.append(head, element("div", detail, "note"));
+    steps.append(item);
+  }
+
+  step("控制台认证", d.deviceBound ? "已绑定本机设备" : "未绑定本机设备",
+    d.authenticated ? { text: "已认证" } : { text: "未认证", cls: "warn" });
+  const tunnel = d.paused ? { text: "已暂停", cls: "idle" }
+    : !d.running ? { text: "未运行", cls: "idle" }
+    : d.online ? { text: "在线" } : { text: "离线", cls: "warn" };
+  step("隧道状态", [
+    d.phase && "阶段：" + d.phase,
+    "后台自启：" + (d.autoStart ? "已开启" : "未开启"),
+    "启动时间：" + formatTime(d.startedAt),
+  ].filter(Boolean).join(" · "), tunnel);
+  step("心跳状态", "最近心跳：" + formatTime(d.lastHeartbeatAt),
+    !d.heartbeatObserved ? { text: "尚未收到心跳", cls: "idle" }
+      : d.heartbeatOnline ? { text: "在线" } : { text: "离线", cls: "warn" });
+
+  const target = d.target || {};
+  const badge = targetBadge(target.state);
+  const measured = badge && target.state !== "checking";
+  const latency = target.latencyMs ?? (measured ? 0 : null);
+  step("本机目标端口",
+    `${d.protocol === "tcp" ? "TCP" : "WEB"} · 127.0.0.1:${d.port || "-"}\n` +
+    `延迟：${latency == null ? "-" : latency + " ms"} · 检测时间：${formatTime(target.checkedAt)}`,
+    badge || { text: "暂无检测结果", cls: "idle" });
+  step("排查建议", d.advice || "暂无排查建议");
+  $("diagnoseResult").replaceChildren(steps);
+}
+
+function openQr(s) {
+  if (disposed || logoutSecret !== null || dialog.open || !status?.services?.includes(s)) return;
+  let svg;
+  try {
+    svg = LinkPortQR.svg(s.url);
+  } catch {
+    return message("暂时无法生成二维码，请复制域名访问。");
+  }
+  if (!svg) return;
+  modal("qrView", "扫码访问");
+  qrAddress = s.url;
+  $("qrTitle").textContent = s.alias;
+  $("qrUrl").textContent = qrAddress;
+  $("qrBox").replaceChildren(svg);
+  $("copyQrUrl").disabled = false;
+}
+
+$("copyQrUrl").onclick = async () => {
+  const button = $("copyQrUrl");
+  if (!qrAddress || !dialog.open || button.disabled) return;
+  const epoch = dialogEpoch;
+  button.disabled = true;
+  let feedback = "已复制根地址";
+  try {
+    await navigator.clipboard.writeText(qrAddress);
+  } catch {
+    feedback = "自动复制失败，请手动复制二维码下方的地址。";
+  }
+  if (disposed || !qrAddress || !dialog.open || epoch !== dialogEpoch) return;
+  button.disabled = false;
+  message(feedback);
+};
+
+function clearServiceViews(close = false) {
+  if (!connectingService && !diagnosis && !qrAddress) return;
+  if (connectingService) {
+    connectingService = null;
+    $("connectSummary").textContent = "";
+    $("connectTcp").hidden = true;
+  }
+  if (diagnosis) {
+    diagnosis.summaryText = "";
+    diagnosis = null;
+    $("diagnoseResult").replaceChildren();
+    $("diagnoseView").hidden = true;
+    $("diagnoseRetry").disabled = $("diagnoseCopy").disabled = true;
+  }
+  if (qrAddress) {
+    qrAddress = "";
+    $("qrBox").replaceChildren();
+    $("qrTitle").textContent = $("qrUrl").textContent = "";
+    $("copyQrUrl").disabled = true;
+    $("qrView").hidden = true;
+  }
+  $("caption").textContent = "";
+  if (close && dialog.open) dialog.close();
+}
+
+// Each opening owns its requests, even when reopening the same service.
+function currentDiagnosis(view) {
+  return view && diagnosis === view && dialog.open && !disposed &&
+    view.epoch === authEpoch && view.owner === status?.me.name;
+}
+
+function setDiagnosisBusy(view, busy) {
+  view.busy = busy;
+  $("diagnoseRetry").disabled = busy;
+  $("diagnoseCopy").disabled = busy || !view.summaryText;
+}
+
+async function runDiagnosis() {
+  const view = diagnosis;
+  if (!currentDiagnosis(view) || view.busy) return;
+  view.summaryText = "";
+  setDiagnosisBusy(view, true);
+  const result = $("diagnoseResult");
+  result.replaceChildren(element("p", "正在检测…", "note"));
+  try {
+    const data = await api("diagnose", { id: view.id });
+    if (!currentDiagnosis(view)) return;
+    renderDiagnosis(data);
+    if (typeof data.summaryText === "string") view.summaryText = data.summaryText;
+  } catch (err) {
+    if (currentDiagnosis(view)) {
+      const detail = err.code === 404 || err.code === 409 ? err.message : "暂时无法获取诊断结果，请稍后重新检测。";
+      result.replaceChildren(element("p", detail, "note"));
+    }
+  } finally {
+    if (currentDiagnosis(view)) setDiagnosisBusy(view, false);
+  }
+}
+
+function openDiagnosis(s) {
+  if (disposed || logoutSecret !== null || dialog.open || status?.me.name !== s.owner) return;
+  modal("diagnoseView", "服务诊断 · " + s.alias);
+  diagnosis = { id: s.id, owner: s.owner, epoch: authEpoch };
+  return runDiagnosis();
+}
+
+$("diagnoseRetry").onclick = runDiagnosis;
+$("diagnoseCopy").onclick = async () => {
+  const view = diagnosis;
+  if (!currentDiagnosis(view) || view.busy || !view.summaryText) return;
+  setDiagnosisBusy(view, true);
+  let feedback = "已复制诊断摘要";
+  try {
+    await navigator.clipboard.writeText(view.summaryText);
+  } catch {
+    feedback = "无法复制诊断摘要，请检查剪贴板权限后重试。";
+  }
+  if (currentDiagnosis(view)) {
+    setDiagnosisBusy(view, false);
+    message(feedback);
+  }
+};
 
 function renderTabs(defs) {
   const wrap = $("tabs");
@@ -703,6 +899,7 @@ function updateDomainPreview() {
 }
 
 function renderDeskBar() {
+  if (disposed) return;
   if (!desktop) {
     $("deskBar").hidden = true;
     return;
@@ -732,6 +929,7 @@ function renderDeskBar() {
     );
   }
   if (localState.deviceBound) infoParts.push("已绑定本机设备（支持断网/重启自动恢复）");
+  if (localState.bindingWarning) infoParts.push(localState.bindingWarning);
   if (s.headline) infoParts.push(s.headline);
   if (u.available && u.latestVersion) infoParts.push("发现新版本 " + u.latestVersion);
   if (localState.lastError) infoParts.push("最近异常：" + localState.lastError);
@@ -798,8 +996,14 @@ function renderOfflineDesktopPanel(errMsg) {
 }
 
 function show(data, local) {
+  if (status && status.me.name !== data.me.name) {
+    authEpoch++;
+    clearServiceViews(true);
+  }
   status = data;
   localState = local || { pubs: {}, visitors: {}, portal: "", logs: [] };
+  const sameAccount = !localState.user || localState.user === data.me.name;
+  if (!sameAccount) clearServiceViews(true);
   const admin = data.me.name === "admin";
   if (!admin && ssoHost) {
     location.replace(
@@ -816,7 +1020,9 @@ function show(data, local) {
   const devices = data.devices || [];
   const mine = services.filter((s) => s.owner === data.me.name);
   const sharedOthers = services.filter((s) => s.owner !== data.me.name && s.shared);
-  const tcpServices = services.filter((s) => s.protocol === "tcp");
+  const tcpServices = services.filter(
+    (s) => s.protocol === "tcp" || (desktop && localState.visitors?.[s.id]?.needsApproval),
+  );
 
   $("who").textContent = admin
     ? "管理员"
@@ -996,8 +1202,17 @@ function show(data, local) {
           cls: vis.online ? "mapped" : "warn",
         });
       }
-      if (vis?.autoStart) badges.push({ text: "自动恢复", cls: "idle" });
+      if (vis?.needsApproval) {
+        badges.push({ text: "配置变更待确认", cls: "warn" });
+      } else if (localState.deviceBound && vis?.autoStart) {
+        badges.push({ text: "自动恢复", cls: "idle" });
+      }
       const subtitle = `所属 @${s.ownerHandle || s.owner} · 远端目标 127.0.0.1:${s.port}${s.shared ? " · 团队共享" : " · 仅本人"}${vis?.error ? " · " + vis.error : ""}`;
+      if (s.protocol !== "tcp") {
+        badges[0] = { text: "已改为 WEB", cls: "warn" };
+        row(list, s.alias, subtitle, badges);
+        continue;
+      }
       const { info, buttons } = row(list, s.alias, subtitle, badges);
       if (vis?.bindAddr && vis.running) {
         const line = element("div", "本机连接地址：" + vis.bindAddr, "entryLink");
@@ -1015,15 +1230,17 @@ function show(data, local) {
       } else if (desktop && s.online) {
         button(
           buttons,
-          "建立本地映射",
+          vis?.needsApproval ? "核对并重新建立映射" : "建立本地映射",
           async () => {
-            connectingService = s;
+            // The list may refresh while the user reviews this target.
+            const snapshot = Object.freeze({ ...s });
+            modal("connectTcp", "接入远程 TCP 服务");
+            connectingService = snapshot;
             $("connectSummary").textContent =
-              `将远端 @${s.ownerHandle || s.owner} / ${s.alias}（127.0.0.1:${s.port}）安全映射到本机 127.0.0.1。`;
+              `将远端 @${snapshot.ownerHandle || snapshot.owner} / ${snapshot.alias}（127.0.0.1:${snapshot.port}）安全映射到本机 127.0.0.1。`;
             $("connectBindPort").value = "";
             $("connectAutoStart").checked = false;
             $("connectAutoWrap").hidden = true;
-            modal("connectTcp", "接入远程 TCP 服务");
           },
           "primary",
         );
@@ -1044,7 +1261,21 @@ function show(data, local) {
   for (const s of items) {
     const isOwner = s.owner === data.me.name;
     const isHTTP = s.protocol !== "tcp";
-    const pub = localState.pubs?.[s.id];
+    const pub = desktop && isOwner ? localState.pubs?.[s.id] : null;
+    const remotePublisher = s.publisherDeviceId && s.publisherDeviceId !== localState.deviceId;
+    const localPublisher = Boolean(pub?.running && !remotePublisher);
+    const publisher = localPublisher
+      ? "本机发布"
+      : s.publisherDeviceName
+        ? `由 ${s.publisherDeviceName} 发布`
+        : "其他设备发布";
+    const approvedHere = Boolean(pub?.autoStart ?? localState.approvedPubIds?.includes(s.id));
+    const autoStart = Boolean(localState.deviceBound && approvedHere);
+    const inactive = !s.active && !s.online;
+    const canDiagnose = desktop && isOwner && sameAccount && !remotePublisher && !s.stopReason &&
+      (localPublisher || (approvedHere && !pub?.blocked && !pub?.needsApproval &&
+        (inactive || (s.publisherDeviceId && s.publisherDeviceId === localState.deviceId))));
+    const target = canDiagnose && localPublisher && isHTTP ? targetBadge(pub.target?.state) : null;
     const badges = [{ text: isHTTP ? "WEB" : "TCP", cls: isHTTP ? "proto-web" : "proto-tcp" }];
 
     if (s.online) {
@@ -1053,8 +1284,8 @@ function show(data, local) {
       badges.push({ text: "管理员已暂停", cls: "warn" });
     } else if (s.stopReason === "user") {
       badges.push({ text: "已停止", cls: "idle" });
-    } else if (s.active || pub?.running) {
-      badges.push({ text: pub?.phase || "连接中", cls: "warn" });
+    } else if (s.active || localPublisher) {
+      badges.push({ text: (localPublisher && pub.phase) || "连接中", cls: "warn" });
     } else if (pub?.needsApproval) {
       badges.push({ text: "配置变更待确认", cls: "warn" });
     } else if (pub?.error) {
@@ -1063,7 +1294,11 @@ function show(data, local) {
       badges.push({ text: "未发布", cls: "idle" });
     }
     if (s.shared) badges.push({ text: "团队共享", cls: "idle" });
-    if (desktop && isOwner && pub?.autoStart) badges.push({ text: "后台自启", cls: "mapped" });
+    if ((isOwner || admin) && (s.active || s.online || localPublisher)) {
+      badges.push({ text: publisher, cls: localPublisher ? "mapped" : "idle" });
+    }
+    if (desktop && isOwner && autoStart) badges.push({ text: "本机后台自启", cls: "mapped" });
+    if (target) badges.push(target);
 
     const parts = [`127.0.0.1:${s.port}`];
     if (isHTTP && s.rewriteLocal) parts.push("重写 Host/Origin");
@@ -1071,6 +1306,14 @@ function show(data, local) {
     if (pub?.error) parts.push(pub.error);
 
     const { info, buttons } = row(list, s.alias, parts.join(" · "), badges);
+    if (target?.cls === "warn") {
+      info.append(element("div", "请先启动本机应用，LinkPort 将自动重新检测", "note"));
+    }
+    if (canDiagnose) {
+      const diagnose = element("button", "诊断", "minor");
+      diagnose.onclick = () => openDiagnosis(s);
+      buttons.append(diagnose);
+    }
 
     if (isHTTP && s.url) {
       const a = element("a", s.url, "entryLink");
@@ -1079,6 +1322,11 @@ function show(data, local) {
       a.rel = "noreferrer noopener";
       info.append(a);
       button(buttons, "复制域名", () => copy(s.url));
+      if (typeof LinkPortQR !== "undefined" && LinkPortQR.valid(s.url)) {
+        const scan = element("button", "扫码", "minor");
+        scan.onclick = () => openQr(s);
+        buttons.append(scan);
+      }
       if (s.online && !admin) extLink(buttons, "打开 ↗", s.url);
     } else if (!isHTTP && !admin && s.online && desktop) {
       button(buttons, "接入 TCP", () => {
@@ -1087,17 +1335,21 @@ function show(data, local) {
       });
     }
 
-    if (s.active || pub?.running) {
-      if (desktop && isOwner && localState.deviceBound) {
-        button(buttons, pub?.autoStart ? "取消后台自启" : "加入后台自启", () =>
-          api("autostart", { id: s.id, scope: "pub", autoStart: !pub?.autoStart }),
+    if (s.active || s.online || localPublisher) {
+      if (localPublisher && localState.deviceBound) {
+        button(buttons, autoStart ? "取消后台自启" : "加入后台自启", () =>
+          api("autostart", { id: s.id, scope: "pub", autoStart: !autoStart }),
         );
       }
       if (admin || isOwner) {
-        button(buttons, admin ? "强制下线" : "停止", () => api("stop", { id: s.id }));
+        button(buttons, admin ? "强制下线" : "停止", () => {
+          if (!localPublisher && !confirm(`「${s.alias}」${publisher}。停止将中断现有连接，确认继续？`)) return null;
+          return api("stop", { id: s.id });
+        });
       }
     } else if (desktop && isOwner) {
-      const startLabel = s.stopReason ? "恢复并启动" : "启动发布";
+      let startLabel = s.stopReason ? "恢复并启动" : "启动发布";
+      if (localState.deviceBound && !autoStart) startLabel += "（仅本次）";
       button(
         buttons,
         startLabel,
@@ -1111,7 +1363,7 @@ function show(data, local) {
             id: s.id,
             port: s.port,
             controlRevision: rev,
-            autoStart: Boolean(localState.deviceBound),
+            autoStart,
           });
           if (res.warning) {
             message(res.warning);
@@ -1163,7 +1415,7 @@ function show(data, local) {
 }
 
 async function reload() {
-  if (disposed) return;
+  if (disposed || logoutSecret !== null) return;
   if (refreshing) {
     reloadQueued = true;
     return;
@@ -1177,7 +1429,7 @@ async function reload() {
         if (disposed || epoch !== authEpoch) return;
         localState = snap;
       } catch {
-        // ignore if local desk token invalid
+        if (disposed || logoutSecret !== null || epoch !== authEpoch) return;
       }
     }
     const data = await api("state");
@@ -1204,11 +1456,12 @@ async function reload() {
 }
 
 function modal(id, title) {
+  clearServiceViews();
   dialogEpoch++;
   if (toastIsSecret) clearToast();
   else $("toast").hidden = true;
   resetPasswordToggles(dialog);
-  for (const n of ["issued", "invite", "service", "editService", "connectTcp", "reauthForm", "passwordForm"])
+  for (const n of ["issued", "invite", "service", "editService", "connectTcp", "diagnoseView", "qrView", "reauthForm", "passwordForm"])
     $(n).hidden = n !== id;
   $("caption").textContent = title;
   if (!dialog.open) dialog.showModal();
@@ -1238,9 +1491,12 @@ $("connectBindPort").oninput = () => {
 
 $("close").onclick = () => {
   pendingReauthAction = null;
+  clearServiceViews();
   dialog.close();
 };
 dialog.onclose = () => {
+  if (disposed || dialog.open) return;
+  clearServiceViews();
   dialogEpoch++;
   pendingReauthAction = null;
   if (toastIsSecret) clearToast();
@@ -1324,21 +1580,33 @@ form("editService", async () => {
 });
 
 form("connectTcp", async () => {
-  if (!connectingService) return;
+  const snapshot = connectingService;
+  if (!desktop || !snapshot || !dialog.open || $("connectTcp").hidden) return;
   const raw = ($("connectBindPort").value || "").trim();
   const bindPort = raw === "" ? 0 : Number(raw);
   if (!Number.isInteger(bindPort) || bindPort < 0 || bindPort > 65535)
     throw new Error("本机映射端口应为 1 至 65535 或留空");
   const aEpoch = authEpoch;
   const dEpoch = dialogEpoch;
-  const res = await api("connect", {
-    id: connectingService.id,
-    bindPort,
-    autoStart: bindPort > 0 && $("connectAutoStart").checked,
-  });
-  if (disposed || aEpoch !== authEpoch || dEpoch !== dialogEpoch) return;
-  dialog.close();
-  message(res.warning || "本地 TCP 映射已就绪：" + res.bindAddr);
+  let feedback;
+  try {
+    const res = await api("connect", {
+      id: snapshot.id,
+      bindPort,
+      autoStart: bindPort > 0 && $("connectAutoStart").checked,
+      expectedOwner: snapshot.owner,
+      expectedPort: snapshot.port,
+      expectedProtocol: snapshot.protocol,
+      expectedControlRevision: snapshot.controlRevision ?? 0,
+    });
+    feedback = res.warning || "本地 TCP 映射已就绪：" + res.bindAddr;
+  } catch (err) {
+    if (err.code !== 409 || err.apiCode !== "CONFIG_CHANGED") throw err;
+    feedback = "远端服务配置已变更，请在列表刷新后重新确认。";
+  }
+  if (disposed || aEpoch !== authEpoch || dEpoch !== dialogEpoch || !dialog.open) return;
+  clearServiceViews(true);
+  message(feedback);
   await reload();
 });
 
@@ -1384,7 +1652,7 @@ async function pollDesktopSignedOutState() {
 
 const timer = setInterval(
   () => {
-    if (disposed || dialog.open) return;
+    if (disposed || logoutSecret !== null || dialog.open) return;
     if (status || (desktop && localState.deviceBound)) {
       void reload();
     } else if (desktop && (localState.credLoadPending || localState.credClearPending)) {

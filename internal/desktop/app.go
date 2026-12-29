@@ -79,16 +79,20 @@ type rotationBarrier struct {
 }
 
 type pubJob struct {
-	service   contract.Service
-	gen       uint64
-	authGen   uint64
-	leaseID   string
-	lease     string
-	requestID string
-	startedAt time.Time
-	handle    *tunnel.Handle
-	cancel    context.CancelFunc
-	stopOnce  sync.Once
+	service           contract.Service
+	gen               uint64
+	authGen           uint64
+	leaseID           string
+	lease             string
+	requestID         string
+	heartbeat         heartbeatGate
+	lastHeartbeatAt   time.Time
+	heartbeatOnline   bool
+	offlineHeartbeats int
+	startedAt         time.Time
+	handle            *tunnel.Handle
+	cancel            context.CancelFunc
+	stopOnce          sync.Once
 }
 
 type visJob struct {
@@ -96,6 +100,7 @@ type visJob struct {
 	gen       uint64
 	authGen   uint64
 	grantID   string
+	heartbeat heartbeatGate
 	token     string
 	bindPort  int
 	bindAddr  string
@@ -106,38 +111,47 @@ type visJob struct {
 }
 
 type runtimeNote struct {
-	Phase      string `json:"phase"`
-	Error      string `json:"error,omitempty"`
-	Code       string `json:"code,omitempty"`
-	RetryCount int    `json:"retryCount,omitempty"`
-	NextRetry  int64  `json:"nextRetry,omitempty"`
-	Blocked    bool   `json:"blocked,omitempty"`
-	NeedsOK    bool   `json:"needsApproval,omitempty"`
+	retryAt    time.Time // Precise internal deadline. NextRetry remains Unix seconds for the console.
+	Phase      string    `json:"phase"`
+	Error      string    `json:"error,omitempty"`
+	Code       string    `json:"code,omitempty"`
+	RetryCount int       `json:"retryCount,omitempty"`
+	NextRetry  int64     `json:"nextRetry,omitempty"`
+	Blocked    bool      `json:"blocked,omitempty"`
+	NeedsOK    bool      `json:"needsApproval,omitempty"`
 }
 
 type localPubView struct {
-	Phase      string `json:"phase"`
-	Running    bool   `json:"running"`
-	Online     bool   `json:"online"`
-	LocalAddr  string `json:"localAddr,omitempty"`
-	AutoStart  bool   `json:"autoStart"`
-	Blocked    bool   `json:"blocked,omitempty"`
-	NeedsOK    bool   `json:"needsApproval,omitempty"`
-	RetryCount int    `json:"retryCount,omitempty"`
-	NextRetry  int64  `json:"nextRetry,omitempty"`
-	Error      string `json:"error,omitempty"`
+	Target            *TargetHealth `json:"target,omitempty"`
+	StartedAt         int64         `json:"startedAt,omitempty"`
+	LastHeartbeatAt   int64         `json:"lastHeartbeatAt,omitempty"`
+	HeartbeatOnline   bool          `json:"heartbeatOnline,omitempty"`
+	HeartbeatObserved bool          `json:"heartbeatObserved,omitempty"`
+	Phase             string        `json:"phase"`
+	Running           bool          `json:"running"`
+	Online            bool          `json:"online"`
+	LocalAddr         string        `json:"localAddr,omitempty"`
+	AutoStart         bool          `json:"autoStart"`
+	Blocked           bool          `json:"blocked,omitempty"`
+	NeedsOK           bool          `json:"needsApproval,omitempty"`
+	RetryCount        int           `json:"retryCount,omitempty"`
+	NextRetry         int64         `json:"nextRetry,omitempty"`
+	Error             string        `json:"error,omitempty"`
 }
 
 type localVisView struct {
-	GrantID   string `json:"grantId,omitempty"`
-	Alias     string `json:"alias,omitempty"`
-	Owner     string `json:"owner,omitempty"`
-	Phase     string `json:"phase"`
-	Running   bool   `json:"running"`
-	Online    bool   `json:"online"`
-	BindAddr  string `json:"bindAddr,omitempty"`
-	AutoStart bool   `json:"autoStart"`
-	Error     string `json:"error,omitempty"`
+	GrantID    string `json:"grantId,omitempty"`
+	Alias      string `json:"alias,omitempty"`
+	Owner      string `json:"owner,omitempty"`
+	Phase      string `json:"phase"`
+	Running    bool   `json:"running"`
+	Online     bool   `json:"online"`
+	BindAddr   string `json:"bindAddr,omitempty"`
+	NeedsOK    bool   `json:"needsApproval,omitempty"`
+	RetryCount int    `json:"retryCount,omitempty"`
+	NextRetry  int64  `json:"nextRetry,omitempty"`
+	AutoStart  bool   `json:"autoStart"`
+	Error      string `json:"error,omitempty"`
 }
 
 type apiError struct {
@@ -176,6 +190,7 @@ type App struct {
 	mu                  sync.Mutex
 	consolePort         int
 	cfg                 Config
+	cfgLoadErr          error
 	instanceID          string
 	allowLegacyInstance bool
 	authGen             uint64
@@ -203,8 +218,12 @@ type App struct {
 	hasDeviceSess     bool
 	deviceSessExpires int64
 	paused            bool
+	verifyActive      bool
+	verification      verificationBatch
+	lastResume        time.Time
 	needsLogin        bool
 	lastError         string
+	bindingWarning    string
 	shuttingDown      bool
 	wgWaiting         bool
 	bgCtx             context.Context
@@ -224,14 +243,18 @@ type App struct {
 	deviceClient      *http.Client
 	pwdRotating       map[*http.Client]*rotationBarrier
 
-	pubs             map[string]*pubJob
-	visitors         map[string]*visJob
-	startingPubPorts map[string]int // serviceID -> localPort while claiming/starting
-	startingVisPorts map[string]int // serviceID -> fixed bindPort while starting
-	pubNotes         map[string]runtimeNote
-	visNotes         map[string]runtimeNote
-	suppressedPub    map[string]bool // blocks auto-recovery after stop/delete until config removal or manual start
-	suppressedVis    map[string]bool // blocks auto-recovery after disconnect until config removal or manual connect
+	probes             probeEngine
+	pendingClaims      map[string]pendingClaim
+	pubs               map[string]*pubJob
+	visitors           map[string]*visJob
+	startingPubPorts   map[string]int // serviceID -> localPort while claiming/starting
+	startingVisPorts   map[string]int // serviceID -> fixed bindPort while starting
+	startingPubCancels map[string]context.CancelFunc
+	startingVisCancels map[string]context.CancelFunc
+	pubNotes           map[string]runtimeNote
+	visNotes           map[string]runtimeNote
+	suppressedPub      map[string]bool // blocks auto-recovery after stop/delete until config removal or manual start
+	suppressedVis      map[string]bool // blocks auto-recovery after disconnect until config removal or manual connect
 
 	tickets      map[string]launchTicket
 	deskSessions map[string]deskSession
@@ -266,51 +289,55 @@ func NewApp(opts Options) *App {
 			store = credential.NewStore("")
 		}
 	}
-	cfg := loadConfig(cfgPath)
+	// Only SavePreferredPortal persists an explicit -portal. Keep the runtime
+	// origin separate so saving unrelated preferences cannot pin an env override.
+	cfg, cfgErr := loadConfigStrict(cfgPath)
+	if cfgErr != nil {
+		cfg = defaultConfig()
+	}
 	portal := strings.TrimRight(strings.TrimSpace(opts.PortalURL), "/")
 	if portal == "" {
 		portal = contract.ControlURL
 	}
 	logger := NewRingLogger(logDir)
-	if cfg.Portal != "" && cfg.Portal != portal {
-		// Portal changed explicitly; keep approved services scoped by Portal field.
-		cfg.Portal = portal
-		if err := saveConfig(cfgPath, cfg); err != nil {
-			logger.Logf("警告：保存控制台地址变更失败：%v", err)
-		}
-	} else if cfg.Portal == "" {
-		cfg.Portal = portal
+	if cfgErr != nil {
+		logger.Logf("配置读取失败，已禁止覆盖 config.json：%v", cfgErr)
 	}
 
 	a := &App{
-		portal:           portal,
-		dataDir:          dataDir,
-		cfgPath:          cfgPath,
-		credStatePath:    credStatePath,
-		trayMode:         opts.TrayMode,
-		credStore:        store,
-		autostart:        opts.Autostart,
-		logger:           logger,
-		onSummary:        opts.OnSummaryChange,
-		onQuit:           opts.OnQuit,
-		consolePort:      opts.ConsolePort,
-		cfg:              cfg,
-		svcGen:           map[string]uint64{},
-		pubApproveGen:    map[string]uint64{},
-		visApproveGen:    map[string]uint64{},
-		pubs:             map[string]*pubJob{},
-		visitors:         map[string]*visJob{},
-		startingPubPorts: map[string]int{},
-		startingVisPorts: map[string]int{},
-		pubNotes:         map[string]runtimeNote{},
-		visNotes:         map[string]runtimeNote{},
-		suppressedPub:    map[string]bool{},
-		suppressedVis:    map[string]bool{},
-		pwdRotating:      map[*http.Client]*rotationBarrier{},
-		tickets:          map[string]launchTicket{},
-		deskSessions:     map[string]deskSession{},
-		reconcileCh:      make(chan struct{}, 1),
-		updateCheckCh:    make(chan struct{}, 1),
+		portal:             portal,
+		dataDir:            dataDir,
+		cfgPath:            cfgPath,
+		credStatePath:      credStatePath,
+		trayMode:           opts.TrayMode,
+		credStore:          store,
+		autostart:          opts.Autostart,
+		logger:             logger,
+		onSummary:          opts.OnSummaryChange,
+		onQuit:             opts.OnQuit,
+		consolePort:        opts.ConsolePort,
+		cfg:                cfg,
+		cfgLoadErr:         cfgErr,
+		svcGen:             map[string]uint64{},
+		pubApproveGen:      map[string]uint64{},
+		visApproveGen:      map[string]uint64{},
+		probes:             newProbeEngine(),
+		pendingClaims:      map[string]pendingClaim{},
+		pubs:               map[string]*pubJob{},
+		visitors:           map[string]*visJob{},
+		startingPubPorts:   map[string]int{},
+		startingVisPorts:   map[string]int{},
+		startingPubCancels: map[string]context.CancelFunc{},
+		startingVisCancels: map[string]context.CancelFunc{},
+		pubNotes:           map[string]runtimeNote{},
+		visNotes:           map[string]runtimeNote{},
+		suppressedPub:      map[string]bool{},
+		suppressedVis:      map[string]bool{},
+		pwdRotating:        map[*http.Client]*rotationBarrier{},
+		tickets:            map[string]launchTicket{},
+		deskSessions:       map[string]deskSession{},
+		reconcileCh:        make(chan struct{}, 1),
+		updateCheckCh:      make(chan struct{}, 1),
 	}
 	a.interactiveClient = newTrackingHTTPClient(&a.intCookieGen)
 	a.deviceClient = newTrackingHTTPClient(&a.devCookieGen)
@@ -321,13 +348,20 @@ func NewApp(opts Options) *App {
 	// unreadable/corrupt, or marks PendingClear / blocks this DeviceID, NEVER
 	// auto-restore any device credential.
 	blockState, blockErr := loadCredBlockState(a.credStatePath)
-	blockForThisPortal := blockState.PortalOrigin == "" || strings.EqualFold(strings.TrimRight(blockState.PortalOrigin, "/"), portal)
+	blockForThisPortal := blockState.appliesTo(portal)
 	if blockErr != nil {
 		a.credClearPending = true
 		a.credClearStatus = "failed"
 		a.needsLogin = true
 		a.lastError = "本机凭据防恢复状态文件异常（" + blockErr.Error() + "），已禁止自动恢复设备登录，请重新登录或检查数据目录"
 		a.logger.Logf("警告：读取本机凭据防恢复状态文件失败（%v），已按 fail-closed 策略禁止自动加载设备凭据", blockErr)
+	} else if !store.Supported() {
+		if credMarkerExists(a.credStatePath) {
+			a.credClearPending = true
+			a.credClearStatus = "failed"
+			a.lastError = "本机加密凭据存储不可用，已保留防恢复标记，请恢复存储后重启清理"
+			a.logger.Logf("%s", a.lastError)
+		}
 	} else if blockState.PendingClear && blockForThisPortal {
 		a.credClearPending = true
 		a.credClearStatus = "retrying"
@@ -386,6 +420,9 @@ func (a *App) updateConfigWithHook(mutate func(cfg *Config) (changed bool, err e
 	if !changed {
 		return nil
 	}
+	if a.cfgLoadErr != nil {
+		return a.cfgLoadErr
+	}
 	if err := saveConfig(a.cfgPath, next); err != nil {
 		return err
 	}
@@ -394,6 +431,7 @@ func (a *App) updateConfigWithHook(mutate func(cfg *Config) (changed bool, err e
 	if onPublishedLocked != nil {
 		onPublishedLocked()
 	}
+	a.invalidateChangedProbesLocked()
 	a.mu.Unlock()
 	return nil
 }
@@ -420,6 +458,7 @@ func (a *App) startBackground(fn func()) bool {
 func (a *App) SetConsolePort(port int) {
 	a.mu.Lock()
 	a.consolePort = port
+	a.invalidateChangedProbesLocked()
 	a.mu.Unlock()
 }
 
@@ -448,7 +487,12 @@ func (a *App) Start(ctx context.Context) {
 	credClearStartupRetry := a.credClearPending && a.credClearStatus == "retrying"
 	startCredGen := a.credGen
 	if !a.wgWaiting {
-		a.wg.Add(2)
+		a.startProbeLoopLocked(bgCtx)
+		a.wg.Add(3)
+		go func() {
+			defer a.wg.Done()
+			a.resumeLoop(bgCtx, 3*time.Second, time.Now)
+		}()
 		go func() {
 			defer a.wg.Done()
 			a.supervisorLoop(bgCtx)
@@ -491,27 +535,6 @@ func (a *App) TriggerReconcile() {
 	}
 }
 
-// OnPowerResume is invoked when Windows wakes from sleep/hibernate.
-func (a *App) OnPowerResume() {
-	a.logger.Logf("检测到系统休眠唤醒，稍后自动核验隧道并恢复")
-	a.mu.Lock()
-	bgCtx := a.bgCtx
-	a.mu.Unlock()
-	if bgCtx == nil {
-		bgCtx = context.Background()
-	}
-	a.startBackground(func() {
-		t := time.NewTimer(2500 * time.Millisecond)
-		defer t.Stop()
-		select {
-		case <-bgCtx.Done():
-			return
-		case <-t.C:
-			a.TriggerReconcile()
-		}
-	})
-}
-
 // IssueLaunchTicket mints a 30-second single-use ticket for opening the local
 // console in the user's browser without ever embedding a permanent secret.
 func (a *App) IssueLaunchTicket() string {
@@ -547,7 +570,7 @@ func (a *App) summaryLocked() Summary {
 	totalPubs := len(a.pubs)
 	degraded := false
 	for _, p := range a.pubs {
-		if p.handle.Status().Online {
+		if p.handle != nil && p.handle.Status().Online {
 			onlinePubs++
 		} else {
 			degraded = true
@@ -555,27 +578,35 @@ func (a *App) summaryLocked() Summary {
 	}
 	onlineVis := 0
 	for _, v := range a.visitors {
-		if v.handle.Status().Online {
+		if v.handle != nil && v.handle.Status().Online {
 			onlineVis++
 		} else {
 			degraded = true
 		}
 	}
-	for _, note := range a.pubNotes {
-		if note.Error != "" || note.RetryCount > 0 || note.Blocked || note.NeedsOK {
-			degraded = true
-		}
-	}
-	approvedCount := 0
-	if a.user != "" {
-		for id, ap := range a.cfg.ApprovedPubs {
-			if ap.Portal == a.portal && ap.Account == a.user && !a.suppressedPub[id] {
-				approvedCount++
+	for _, notes := range []map[string]runtimeNote{a.pubNotes, a.visNotes} {
+		for _, note := range notes {
+			if note.Error != "" || note.RetryCount > 0 || note.Blocked || note.NeedsOK {
+				degraded = true
 			}
 		}
 	}
-	if !a.paused && authed && approvedCount > onlinePubs {
-		degraded = true
+	// Match by ID and port. An unrelated online task must never mask a
+	// missing approved publication or fixed TCP mapping.
+	// Historical approvals are dormant during an interactive-only login.
+	if !a.paused && authed && a.hasDevice {
+		for id, ap := range a.cfg.ApprovedPubs {
+			p := a.pubs[id]
+			if a.isApprovedPubLocked(id, ap.LocalPort) && (p == nil || p.service.Port != ap.LocalPort) {
+				degraded = true
+			}
+		}
+		for id, av := range a.cfg.ApprovedVisitors {
+			v := a.visitors[id]
+			if av.BindPort > 0 && a.isApprovedVisitorLocked(id, av.BindPort) && (v == nil || v.bindPort != av.BindPort) {
+				degraded = true
+			}
+		}
 	}
 
 	s := Summary{
@@ -639,9 +670,11 @@ func (a *App) PauseAll() {
 	a.mu.Lock()
 	a.paused = true
 	a.pauseGen++
+	pubs, visitors := a.detachForPauseLocked()
+	client, _ := a.activeClientLocked(false)
 	a.mu.Unlock()
 	a.logger.Logf("已暂停全部隧道")
-	a.stopAllActive(true)
+	a.stopDetachedJobs(pubs, visitors, client, true)
 	a.notifySummary()
 }
 
@@ -649,11 +682,7 @@ func (a *App) PauseAll() {
 func (a *App) ResumeAll() {
 	a.mu.Lock()
 	a.paused = false
-	for id, n := range a.pubNotes {
-		n.RetryCount = 0
-		n.NextRetry = 0
-		a.pubNotes[id] = n
-	}
+	a.resetRetriesLocked()
 	a.mu.Unlock()
 	a.logger.Logf("已恢复后台自动挂机")
 	a.notifySummary()
@@ -664,18 +693,7 @@ func (a *App) ResumeAll() {
 func (a *App) ReconnectAll() {
 	a.mu.Lock()
 	a.paused = false
-	for id, n := range a.pubNotes {
-		n.RetryCount = 0
-		n.NextRetry = 0
-		n.Error = ""
-		a.pubNotes[id] = n
-	}
-	for id, n := range a.visNotes {
-		n.RetryCount = 0
-		n.NextRetry = 0
-		n.Error = ""
-		a.visNotes[id] = n
-	}
+	a.requestVerificationLocked()
 	a.mu.Unlock()
 	a.logger.Logf("用户触发立即重连全部隧道")
 	a.notifySummary()
@@ -690,7 +708,12 @@ func (a *App) Shutdown() {
 		return
 	}
 	a.shuttingDown = true
+	if a.probes.stop != nil {
+		a.probes.stop()
+	}
 	a.pauseGen++
+	pubs, visitors := a.detachAllJobsLocked()
+	client, _ := a.activeClientLocked(false)
 	a.nextLoginSeq++
 	a.committedLoginSeq = a.nextLoginSeq
 	stopBg := a.stopBg
@@ -709,7 +732,7 @@ func (a *App) Shutdown() {
 		stopBg()
 	}
 	a.logger.Logf("正在优雅退出 LinkPort 桌面端...")
-	a.stopAllActive(true)
+	a.stopDetachedJobs(pubs, visitors, client, true)
 
 	a.mu.Lock()
 	a.wgWaiting = true

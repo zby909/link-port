@@ -4,6 +4,7 @@ package credential
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 )
@@ -60,6 +61,18 @@ type Store interface {
 	Save(dev ProtectedDevice) error
 	Clear() error
 }
+
+// A missing persistent backend may still hold a credential. In particular,
+// Clear must not indicate success just because the backend cannot be reached.
+var ErrBackendUnavailable = errors.New("本机加密凭据存储暂不可用")
+
+type unavailableStore struct{ cause error }
+
+func (unavailableStore) Supported() bool                  { return false }
+func (s unavailableStore) err() error                     { return fmt.Errorf("%w：%v", ErrBackendUnavailable, s.cause) }
+func (s unavailableStore) Load() (ProtectedDevice, error) { return ProtectedDevice{}, s.err() }
+func (s unavailableStore) Save(ProtectedDevice) error     { return s.err() }
+func (s unavailableStore) Clear() error                   { return s.err() }
 
 type memoryOnlyStore struct{}
 

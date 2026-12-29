@@ -21,6 +21,7 @@ import (
 
 	"linkport/internal/contract"
 	"linkport/internal/tunnel"
+	"linkport/internal/web/notice"
 )
 
 // TestEndToEndFRPHTTPAndTCP exercises the real embedded frps + frpc data plane:
@@ -128,6 +129,14 @@ func TestEndToEndFRPHTTPAndTCP(t *testing.T) {
 			w.Header().Set("Vary", "Origin")
 		}
 		switch r.URL.Path {
+		case "/custom-502", "/custom-503":
+			w.Header().Set("X-LinkPort-Proxy-Error", contract.CodeTargetUnreachable)
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Header().Set("Content-Security-Policy", "default-src 'self'")
+			w.Header().Set("ETag", `"custom-error"`)
+			code, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/custom-"))
+			w.WriteHeader(code)
+			_, _ = io.WriteString(w, "application error "+r.URL.Path)
 		case "/":
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "public, max-age=3600")
@@ -208,6 +217,66 @@ func TestEndToEndFRPHTTPAndTCP(t *testing.T) {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 
+	for _, host := range []string{"", webSvc.Domain, "unused.example.test"} {
+		for _, method := range []string{"GET", "HEAD"} {
+			r, _ := http.NewRequest(method, portalURL+notice.Stylesheet, nil)
+			if host != "" {
+				r.Host = host
+			}
+			res, err := noRedirect.Do(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := io.ReadAll(res.Body)
+			res.Body.Close()
+			h := res.Header
+			if err != nil || res.StatusCode != 200 || h.Get("Content-Type") != "text/css; charset=utf-8" || h.Get("Cache-Control") != "public, max-age=3600" || h.Get("Referrer-Policy") != "no-referrer" || h.Get("X-Content-Type-Options") != "nosniff" || (len(body) > 0) != (method == "GET") || len(res.Cookies()) != 0 {
+				t.Fatalf("CSS %s host=%q status=%d headers=%v", method, host, res.StatusCode, h)
+			}
+		}
+	}
+	checkNotice := func(host, path string, cookie *http.Cookie, status int, title, code string) {
+		t.Helper()
+		for _, accept := range []string{"text/html", "application/json"} {
+			r, _ := http.NewRequest("GET", portalURL+path, nil)
+			if host != "" {
+				r.Host = host
+			}
+			if cookie != nil {
+				r.AddCookie(cookie)
+			}
+			r.Header.Set("Accept", accept)
+			res, err := noRedirect.Do(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := io.ReadAll(res.Body)
+			res.Body.Close()
+			text, h := string(body), res.Header
+			if err != nil || res.StatusCode != status || !strings.HasPrefix(h.Get("Content-Type"), accept) || h.Get("Cache-Control") != "private, no-store" || h.Get("X-Content-Type-Options") != "nosniff" || h.Get("Referrer-Policy") != "no-referrer" || h.Get("X-LinkPort-Proxy-Error") != "" {
+				t.Fatalf("want %d %s, got %d %v %s", status, accept, res.StatusCode, h, text)
+			}
+			// The loopback Portal URL is our public console in this test.
+			clean := strings.ReplaceAll(text, portalURL, "PUBLIC")
+			for _, bad := range []string{"<style", "style=", "<script", "127.0.0.1", "connectex", "dial tcp", "connection refused", "@co.test", "sensitivequery"} {
+				if strings.Contains(strings.ToLower(clean), bad) {
+					t.Fatalf("unsafe notice contains %q", bad)
+				}
+			}
+			if accept == "text/html" {
+				if h.Get("Content-Security-Policy") != notice.CSP || !strings.Contains(text, title) || !strings.Contains(text, notice.Stylesheet) || !strings.Contains(text, `href="`+portalURL+`/"`) {
+					t.Fatalf("invalid gateway notice %s", text)
+				}
+			} else {
+				var d struct{ Code, Error string }
+				if json.Unmarshal(body, &d) != nil || d.Code != code || d.Error == "" {
+					t.Fatalf("invalid error %s", text)
+				}
+			}
+		}
+	}
+	checkNotice("unused.example.test", "/", nil, 404, "域名未绑定服务", contract.CodeServiceDeleted)
+
 	// 4a. Unauthenticated browser request to subdomain must redirect to /auth/bridge.
 	req, _ := http.NewRequest("GET", portalURL+"/dashboard", nil)
 	req.Host = webSvc.Domain
@@ -279,6 +348,69 @@ func TestEndToEndFRPHTTPAndTCP(t *testing.T) {
 	}
 	if appCookie == nil {
 		t.Fatal("missing subdomain auth cookie")
+	}
+
+	checkNotice("", strings.TrimPrefix(bridgeURL, portalURL), userCookies["bob"], 403, "无权访问此服务", "FORBIDDEN")
+	for _, status := range []int{502, 503} {
+		for _, accept := range []string{"text/html", "application/json"} {
+			path := "/custom-" + strconv.Itoa(status)
+			r, _ := http.NewRequest("GET", portalURL+path, nil)
+			r.Host = webSvc.Domain
+			r.Header.Set("Accept", accept)
+			r.AddCookie(appCookie)
+			res, err := noRedirect.Do(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := io.ReadAll(res.Body)
+			res.Body.Close()
+			if err != nil || res.StatusCode != status || string(b) != "application error "+path || res.Header.Get("X-LinkPort-Proxy-Error") != "" || res.Header.Get("Content-Security-Policy") != "default-src 'self'" || res.Header.Get("ETag") != `"custom-error"` {
+				t.Fatalf("altered application response: %d %v %s", res.StatusCode, res.Header, b)
+			}
+		}
+	}
+
+	// Keep the port reserved while obtaining the SSO cookie. Close it only
+	// after the real frpc has published, before its first HTTP request.
+	reserved, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reserved.Close()
+	var missing contract.Service
+	apiCall("alice", "create", contract.Input{Alias: "unreachable", Protocol: "http", Port: reserved.Addr().(*net.TCPAddr).Port}, 200, &missing)
+	var grant contract.Grant
+	apiCall("alice", "claim", contract.Input{ID: missing.ID, Port: missing.Port, ControlRevision: missing.ControlRevision}, 200, &grant)
+	pub, err := tunnel.StartPublisher(tunnel.PublishOptions{PortalURL: portalURL, ServiceID: missing.ID, FRPUser: grant.FRPUser, FRPToken: grant.FRPToken, ProxyName: grant.ProxyName, Protocol: "http", LocalPort: missing.Port, Domain: grant.Domain})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pub.Stop()
+	bridge, _ := http.NewRequest("GET", portalURL+"/auth/bridge?host="+missing.Domain, nil)
+	bridge.AddCookie(userCookies["alice"])
+	redirect, err := noRedirect.Do(bridge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	redirect.Body.Close()
+	callback, err := redirect.Location()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb, _ := http.NewRequest("GET", portalURL+callback.RequestURI(), nil)
+	cb.Host = missing.Domain
+	session, err := noRedirect.Do(cb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.Body.Close()
+	if session.StatusCode != 302 || len(session.Cookies()) != 1 || session.Cookies()[0].Name != appCookieName {
+		t.Fatal("failed to authorize second Web service")
+	}
+	_ = reserved.Close()
+	checkNotice(missing.Domain, "/check?ticket=sensitivequery", session.Cookies()[0], 502, "暂时无法连接本机应用", contract.CodeTargetUnreachable)
+	if !pub.Status().Online {
+		t.Fatal("missing local target brought down the tunnel")
 	}
 
 	// 4e. Test GET, PUT, DELETE, POST through real FRP tunnel with conditional gateway Origin rewrite!
@@ -550,6 +682,8 @@ func TestEndToEndFRPHTTPAndTCP(t *testing.T) {
 	if respAfter.StatusCode != 503 {
 		t.Fatalf("expected 503 after admin stop, got %d", respAfter.StatusCode)
 	}
+
+	checkNotice(webSvc.Domain, "/reports?secret=sensitivequery", appCookie, 503, "服务当前离线", contract.CodeTargetOffline)
 
 	// 5. Shared Pure TCP (STCP over WebSocket) via linkport_loopback Visitor Plugin:
 	//    test multi-member isolation, fixed-port conflict, Bob revoke, and Admin stop!
