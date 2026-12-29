@@ -572,14 +572,23 @@ func TestProbeInvalidationDiscardsLateResult(t *testing.T) {
 					a.user = "bob@example.test"
 					a.mu.Unlock()
 				case "port":
+					a.mu.Lock()
 					job.service.Port++
+					a.mu.Unlock()
 				case "job":
+					a.mu.Lock()
 					job.gen++
+					a.mu.Unlock()
 				case "generation":
+					a.mu.Lock()
 					a.svcGen[s.ID]++
+					a.mu.Unlock()
 				}
 				if action == "stop" || action == "delete" || action == "logout" || action == "pause" || action == "switch" {
-					if a.probes.entries[s.ID] != nil {
+					a.mu.Lock()
+					cached := a.probes.entries[s.ID]
+					a.mu.Unlock()
+					if cached != nil {
 						t.Fatal("stopped task retained probe cache")
 					}
 				}

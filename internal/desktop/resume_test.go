@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -27,26 +29,40 @@ func TestResumeClockAndNativeDebounce(t *testing.T) {
 			t.Helper()
 			select {
 			case <-a.reconcileCh:
-				if !want || !a.verifyActive {
+				a.mu.Lock()
+				active := a.verifyActive
+				a.verifyActive = false
+				a.mu.Unlock()
+				if !want || !active {
 					t.Fatal("unexpected or unverified reconcile")
 				}
-				a.verifyActive = false
 			default:
-				if want || a.verifyActive {
+				a.mu.Lock()
+				active := a.verifyActive
+				a.mu.Unlock()
+				if want || active {
 					t.Fatal("missing reconcile or stray verification")
 				}
 			}
 		}
 		// The injected wall clock catches up with the native clock on resume.
-		offset := -15 * time.Second
-		a.startBackground(func() { a.resumeLoop(ctx, 3*time.Second, func() time.Time { return time.Now().Add(offset) }) })
+		var offset atomic.Int64
+		offset.Store(int64(-15 * time.Second))
+		a.startBackground(func() {
+			a.resumeLoop(ctx, 3*time.Second, func() time.Time { return time.Now().Add(time.Duration(offset.Load())) })
+		})
 		synctest.Wait()
+		a.mu.Lock()
 		a.pubNotes["retry"] = runtimeNote{RetryCount: 2, NextRetry: time.Now().Unix() + 30}
 		a.visNotes["approval"] = visitorTargetChanged()
 		a.pubNotes["stop"] = runtimeNote{Blocked: true, Error: "stopped"}
-		offset = 0
+		a.mu.Unlock()
+		offset.Store(0)
 		advance(3 * time.Second)
-		if a.lastResume.IsZero() {
+		a.mu.Lock()
+		lastRes := a.lastResume
+		a.mu.Unlock()
+		if lastRes.IsZero() {
 			t.Fatal("missed exact 15s wall clock jump")
 		}
 		advance(time.Second)
@@ -55,7 +71,12 @@ func TestResumeClockAndNativeDebounce(t *testing.T) {
 		check(false)
 		advance(time.Millisecond)
 		check(true)
-		if a.pubNotes["retry"].NextRetry != 0 || a.pubNotes["retry"].RetryCount != 0 || a.visNotes["approval"] != visitorTargetChanged() || a.pubNotes["stop"].Error != "stopped" {
+		a.mu.Lock()
+		retryNote := a.pubNotes["retry"]
+		approvalNote := a.visNotes["approval"]
+		stopNote := a.pubNotes["stop"]
+		a.mu.Unlock()
+		if retryNote.NextRetry != 0 || retryNote.RetryCount != 0 || approvalNote != visitorTargetChanged() || stopNote.Error != "stopped" {
 			t.Fatal("resume did not reset only eligible retries")
 		}
 		a.OnPowerResume()
@@ -67,23 +88,26 @@ func TestResumeClockAndNativeDebounce(t *testing.T) {
 		check(true)
 
 		advance(10 * time.Second)
-		offset = -time.Minute
+		offset.Store(int64(-time.Minute))
 		advance(6 * time.Second)
 		check(false)
-		offset += 15*time.Second - time.Nanosecond
+		offset.Add(int64(15*time.Second - time.Nanosecond))
 		advance(6 * time.Second)
 		check(false)
-		offset += 15 * time.Second
+		offset.Add(int64(15 * time.Second))
 		advance(6 * time.Second)
 		check(true)
 		a.OnPowerResume()
 		synctest.Wait()
 		a.PauseAll() // invalidate an already queued wake check
-		offset += time.Minute
+		offset.Add(int64(time.Minute))
 		a.OnPowerResume()
 		advance(10 * time.Second)
 		check(false)
-		if !a.paused {
+		a.mu.Lock()
+		paused := a.paused
+		a.mu.Unlock()
+		if !paused {
 			t.Fatal("wake resumed a user pause")
 		}
 	})
@@ -123,13 +147,22 @@ func TestSupervisorFiresShortBackoff(t *testing.T) {
 		defer cancel()
 		svc := recoveryService()
 		a.cfg.ApprovedPubs[svc.ID] = recoveryPub(a, svc)
+		var trMu sync.Mutex
 		var claims []string
 		var states int
+		getStats := func() (int, []string) {
+			trMu.Lock()
+			defer trMu.Unlock()
+			return states, append([]string(nil), claims...)
+		}
 		a.deviceClient.Transport = startTransport(func(r *http.Request) (*http.Response, error) {
 			switch r.URL.Path {
 			case "/api/state":
+				trMu.Lock()
 				states++
-				if states > 2 {
+				curStates := states
+				trMu.Unlock()
+				if curStates > 2 {
 					return nil, io.ErrUnexpectedEOF
 				}
 				body, _ := json.Marshal(map[string]any{"me": map[string]string{"name": a.user}, "instanceId": a.instanceID, "services": []contract.Service{svc}})
@@ -139,7 +172,9 @@ func TestSupervisorFiresShortBackoff(t *testing.T) {
 				if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 					t.Error(err)
 				}
+				trMu.Lock()
 				claims = append(claims, in.RequestID)
+				trMu.Unlock()
 				return recoveryResponse(503, `{}`), nil
 			default:
 				t.Errorf("unexpected path %s", r.URL.Path)
@@ -150,24 +185,31 @@ func TestSupervisorFiresShortBackoff(t *testing.T) {
 		a.TriggerReconcile()
 		synctest.Wait()
 		for i := 1; i <= 2; i++ {
-			delay := time.Until(a.pubNotes[svc.ID].retryAt)
-			if len(claims) != i || delay < time.Duration(i)*time.Second || delay > time.Duration(i)*1250*time.Millisecond {
-				t.Fatalf("attempt %d: %d calls, retry in %v", i, len(claims), delay)
+			a.mu.Lock()
+			retryAt := a.pubNotes[svc.ID].retryAt
+			a.mu.Unlock()
+			delay := time.Until(retryAt)
+			_, gotClaims := getStats()
+			if len(gotClaims) != i || delay < time.Duration(i)*time.Second || delay > time.Duration(i)*1250*time.Millisecond {
+				t.Fatalf("attempt %d: %d calls, retry in %v", i, len(gotClaims), delay)
 			}
 			time.Sleep(delay - time.Nanosecond)
 			synctest.Wait()
-			if len(claims) != i {
+			_, gotClaims = getStats()
+			if len(gotClaims) != i {
 				t.Fatal("retry fired early")
 			}
 			time.Sleep(time.Nanosecond)
 			synctest.Wait()
 		}
-		if states != 3 || len(claims) != 2 || claims[0] == "" || claims[0] != claims[1] {
+		gotStates, gotClaims := getStats()
+		if gotStates != 3 || len(gotClaims) != 2 || gotClaims[0] == "" || gotClaims[0] != gotClaims[1] {
 			t.Fatal("retry did not wake at deadline with original request id")
 		}
 		time.Sleep(5 * time.Second)
 		synctest.Wait()
-		if states != 3 {
+		gotStates, _ = getStats()
+		if gotStates != 3 {
 			t.Fatal("stale deadline kept polling failed /state")
 		}
 	})

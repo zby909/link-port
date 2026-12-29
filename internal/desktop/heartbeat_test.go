@@ -55,17 +55,22 @@ func TestPeriodicOfflineHeartbeatsReleaseAndReconcile(t *testing.T) {
 		a.wg.Add(1)
 		go a.keepPubAlive(ctx, p)
 		synctest.Wait()
+		hasPub := func(want *pubJob) bool {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			return a.pubs[s.ID] == want
+		}
 		for i := 1; i <= 10; i++ {
 			time.Sleep(25 * time.Second)
 			synctest.Wait()
 			if beats.Load() != int32(i) {
 				t.Fatalf("missing heartbeat %d", i)
 			}
-			if i < 10 && (ctx.Err() != nil || a.pubs[s.ID] != p || releases.Load() != 0 || len(a.reconcileCh) != 0) {
+			if i < 10 && (ctx.Err() != nil || !hasPub(p) || releases.Load() != 0 || len(a.reconcileCh) != 0) {
 				t.Fatalf("retired before two explicit negatives at %d", i)
 			}
 		}
-		if ctx.Err() == nil || a.pubs[s.ID] != nil || releases.Load() != 1 || len(a.reconcileCh) != 1 {
+		if ctx.Err() == nil || !hasPub(nil) || releases.Load() != 1 || len(a.reconcileCh) != 1 {
 			t.Fatal("periodic stale detection failed to stop, release and reconcile")
 		}
 	})
@@ -137,17 +142,31 @@ func TestTimedOutWakeRechecksUnfinishedGenerations(t *testing.T) {
 		// One healthy job completes, then four slow jobs consume the budget.
 		start := time.Now()
 		a.verifyJobs(t.Context(), jobs, []*visJob{v})
-		if time.Since(start) != heartbeatTimeout || checks.Load() != 5 || !a.verifyActive || len(a.verification.pending) != 7 || a.verification.pending[0].pub != jobs[5] {
-			t.Fatalf("bad pending batch: checks=%d remaining=%d", checks.Load(), len(a.verification.pending))
+		a.mu.Lock()
+		verifyActive := a.verifyActive
+		pendingLen := len(a.verification.pending)
+		var firstPending *pubJob
+		if pendingLen > 0 {
+			firstPending = a.verification.pending[0].pub
+		}
+		a.mu.Unlock()
+		if time.Since(start) != heartbeatTimeout || checks.Load() != 5 || !verifyActive || pendingLen != 7 || firstPending != jobs[5] {
+			t.Fatalf("bad pending batch: checks=%d remaining=%d", checks.Load(), pendingLen)
 		}
 		if d := a.nextSupervisorDelay(time.Now()); d != time.Second {
 			t.Fatalf("unexpected timeout retry delay %v", d)
 		}
+		a.mu.Lock()
 		replacement := addProbeJob(a, services[6].ID, services[6].Port, contract.ProtocolTCP)
+		a.mu.Unlock()
 		slow.Store(false)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		go a.supervisorLoop(ctx)
+		loopDone := make(chan struct{})
+		go func() {
+			defer close(loopDone)
+			a.supervisorLoop(ctx)
+		}()
 		synctest.Wait()
 		time.Sleep(time.Second - time.Millisecond)
 		synctest.Wait()
@@ -157,14 +176,23 @@ func TestTimedOutWakeRechecksUnfinishedGenerations(t *testing.T) {
 		time.Sleep(time.Millisecond)
 		synctest.Wait()
 		cancel()
-		synctest.Wait()
-		if states.Load() != 1 || checks.Load() != 11 || visitorChecks.Load() != 1 || releases.Load() != 1 || a.verifyActive || len(a.verification.pending) != 0 {
+		<-loopDone
+		a.mu.Lock()
+		verifyActive = a.verifyActive
+		pendingLen = len(a.verification.pending)
+		surviving5 := a.pubs[services[5].ID]
+		surviving6 := a.pubs[services[6].ID]
+		pubCount := len(a.pubs)
+		visCount := len(a.visitors)
+		job0Online := jobs[0].heartbeatOnline
+		clear(a.pubs)
+		a.mu.Unlock()
+		if states.Load() != 1 || checks.Load() != 11 || visitorChecks.Load() != 1 || releases.Load() != 1 || verifyActive || pendingLen != 0 {
 			t.Fatalf("incomplete wake retry: states=%d checks=%d visitor=%d releases=%d", states.Load(), checks.Load(), visitorChecks.Load(), releases.Load())
 		}
-		if a.pubs[services[5].ID] != nil || len(a.visitors) != 0 || len(a.pubs) != 6 || a.pubs[services[6].ID] != replacement || !jobs[0].heartbeatOnline {
+		if surviving5 != nil || visCount != 0 || pubCount != 6 || surviving6 != replacement || !job0Online {
 			t.Fatal("incorrect wake survivors")
 		}
-		clear(a.pubs)
 	})
 }
 
@@ -254,28 +282,47 @@ func TestWakeHeartbeatOverlapAndTimeout(t *testing.T) {
 				return nil, r.Context().Err()
 			}
 		})
-		go a.checkPublisherHeartbeat(t.Context(), p, false)
+		done1 := make(chan struct{})
+		go func() {
+			defer close(done1)
+			a.checkPublisherHeartbeat(t.Context(), p, false)
+		}()
 		synctest.Wait()
-		go a.verifyJobs(t.Context(), []*pubJob{p}, nil)
+		done2 := make(chan struct{})
+		go func() {
+			defer close(done2)
+			a.verifyJobs(t.Context(), []*pubJob{p}, nil)
+		}()
 		synctest.Wait()
 		if calls.Load() != 1 {
 			t.Fatal("overlapping requests for the same lease")
 		}
 		close(unblock)
-		synctest.Wait()
-		if calls.Load() != 2 || !p.heartbeatOnline {
+		<-done1
+		<-done2
+		a.mu.Lock()
+		hbOnline := p.heartbeatOnline
+		a.mu.Unlock()
+		if calls.Load() != 2 || !hbOnline {
 			t.Fatal("wake verification lost during periodic heartbeat")
 		}
 
 		v := &visJob{service: s, grantID: "grant", token: "test"}
+		a.mu.Lock()
 		a.visitors[s.ID] = v
+		a.mu.Unlock()
 		start := time.Now()
 		a.verifyJobs(t.Context(), []*pubJob{p}, []*visJob{v})
-		if time.Since(start) != heartbeatTimeout || a.pubs[s.ID] != p || a.visitors[s.ID] != v || !p.heartbeatOnline {
-			t.Fatal("timeout discarded a job or exceeded the shared deadline")
-		}
+		a.mu.Lock()
+		keptPub := a.pubs[s.ID] == p
+		keptVis := a.visitors[s.ID] == v
+		hbOnline = p.heartbeatOnline
 		delete(a.pubs, s.ID)
 		delete(a.visitors, s.ID)
+		a.mu.Unlock()
+		if time.Since(start) != heartbeatTimeout || !keptPub || !keptVis || !hbOnline {
+			t.Fatal("timeout discarded a job or exceeded the shared deadline")
+		}
 	})
 }
 
