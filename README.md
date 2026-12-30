@@ -19,6 +19,9 @@
   <img src="https://img.shields.io/badge/FRP-v0.72.1-0ea5e9?style=flat" alt="FRP v0.72.1" />
   <img src="https://img.shields.io/badge/Docker-scratch%20%7C%20linux%2Famd64-2496ED?style=flat&logo=docker&logoColor=white" alt="Docker scratch" />
   <img src="https://img.shields.io/badge/Desktop-Windows%20%7C%20macOS%20%7C%20Linux-6366f1?style=flat" alt="Desktop Platforms" />
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat" alt="MIT License" />
+  </a>
 </p>
 
 <p>
@@ -299,3 +302,10 @@ go run ./cmd/roster -url https://portal.example.com -key-file ADMIN_KEY -archive
 ```
 
 </details>
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源；构建产物中内嵌的 Go 标准库与 [frp](https://github.com/fatedier/frp) 遵循其各自开源协议（发行压缩包 `notices/` 目录内随附原始许可声明）。
+

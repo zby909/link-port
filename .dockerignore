@@ -12,6 +12,7 @@
 !cmd/portal/**
 !cmd/desk/**
 !README.md
+!LICENSE
 !Dockerfile
 !assets/
 assets/**
