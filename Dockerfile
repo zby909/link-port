@@ -4,6 +4,7 @@ COPY go.mod go.sum ./
 COPY cmd ./cmd
 COPY README.md ./
 COPY assets/banner.svg ./assets/banner.svg
+COPY assets/preview.svg ./assets/preview.svg
 COPY internal/contract ./internal/contract
 COPY internal/control ./internal/control
 COPY internal/credential ./internal/credential
@@ -25,10 +26,10 @@ RUN set -eu; \
     CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o LinkPort-darwin-amd64 ./cmd/desk; \
     chmod 0755 LinkPort-linux-amd64 LinkPort-darwin-arm64 LinkPort-darwin-amd64; \
     sha256sum LinkPort-windows-amd64.exe LinkPort-linux-amd64 LinkPort-darwin-arm64 LinkPort-darwin-amd64 > SHA256SUMS.txt; \
-    zip -qr /downloads/LinkPort-windows-amd64.zip LinkPort-windows-amd64.exe README.md assets/banner.svg SHA256SUMS.txt notices; \
-    zip -qr /downloads/LinkPort-linux-amd64.zip LinkPort-linux-amd64 README.md assets/banner.svg SHA256SUMS.txt notices; \
-    zip -qr /downloads/LinkPort-darwin-arm64.zip LinkPort-darwin-arm64 README.md assets/banner.svg SHA256SUMS.txt notices; \
-    zip -qr /downloads/LinkPort-darwin-amd64.zip LinkPort-darwin-amd64 README.md assets/banner.svg SHA256SUMS.txt notices; \
+    zip -qr /downloads/LinkPort-windows-amd64.zip LinkPort-windows-amd64.exe README.md assets/banner.svg assets/preview.svg SHA256SUMS.txt notices; \
+    zip -qr /downloads/LinkPort-linux-amd64.zip LinkPort-linux-amd64 README.md assets/banner.svg assets/preview.svg SHA256SUMS.txt notices; \
+    zip -qr /downloads/LinkPort-darwin-arm64.zip LinkPort-darwin-arm64 README.md assets/banner.svg assets/preview.svg SHA256SUMS.txt notices; \
+    zip -qr /downloads/LinkPort-darwin-amd64.zip LinkPort-darwin-amd64 README.md assets/banner.svg assets/preview.svg SHA256SUMS.txt notices; \
     for spec in \
       "LinkPort-windows-amd64.zip:LinkPort-windows-amd64.exe" \
       "LinkPort-linux-amd64.zip:LinkPort-linux-amd64" \
@@ -36,7 +37,7 @@ RUN set -eu; \
       "LinkPort-darwin-amd64.zip:LinkPort-darwin-amd64"; do \
       zfile="${spec%%:*}"; bin="${spec#*:}"; \
       entries="$(unzip -Z1 "/downloads/$zfile")"; \
-      for req in "$bin" "README.md" "assets/banner.svg" "SHA256SUMS.txt" "notices/Go/LICENSE" "notices/frp/LICENSE"; do \
+      for req in "$bin" "README.md" "assets/banner.svg" "assets/preview.svg" "SHA256SUMS.txt" "notices/Go/LICENSE" "notices/frp/LICENSE"; do \
         printf '%s\n' "$entries" | grep -Fxq "$req" || { echo "Missing $req in $zfile" >&2; exit 1; }; \
       done; \
     done; \

@@ -1,0 +1,248 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 580" width="1200" height="580" role="img" aria-label="LinkPort 3.5.0 桌面端控制台、端口实时探活、一键诊断与手机扫码访问预览">
+  <defs>
+    <linearGradient id="canvasBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0d1b1f"/>
+      <stop offset="55%" stop-color="#12292d"/>
+      <stop offset="100%" stop-color="#0e1f24"/>
+    </linearGradient>
+    <radialGradient id="softGlow1" cx="20%" cy="22%" r="45%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="softGlow2" cx="84%" cy="76%" r="42%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="cardShadow" x="-8%" y="-8%" width="116%" height="120%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#041013" flood-opacity="0.42"/>
+    </filter>
+    <filter id="popShadow" x="-12%" y="-12%" width="124%" height="130%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#071916" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+
+  <!-- Outer presentation backdrop (works cleanly in both GitHub Light & Dark themes) -->
+  <rect x="6" y="6" width="1188" height="568" rx="22" fill="url(#canvasBg)" stroke="#1f3b42" stroke-width="1.5"/>
+  <rect x="6" y="6" width="1188" height="568" rx="22" fill="url(#softGlow1)"/>
+  <rect x="6" y="6" width="1188" height="568" rx="22" fill="url(#softGlow2)"/>
+
+  <!-- ==================== LEFT: DESKTOP CONSOLE WINDOW ==================== -->
+  <g transform="translate(34, 32)" filter="url(#cardShadow)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+    <!-- Window shell -->
+    <rect x="0" y="0" width="760" height="516" rx="16" fill="#f7f8f3" stroke="#cbd5ce" stroke-width="1"/>
+
+    <!-- Browser chrome bar -->
+    <path d="M0 16 Q0 0 16 0 H744 Q760 0 760 16 V40 H0 Z" fill="#ecf0eb"/>
+    <line x1="0" y1="40" x2="760" y2="40" stroke="#d8ded6" stroke-width="1"/>
+    <circle cx="20" cy="20" r="5" fill="#f87171"/>
+    <circle cx="37" cy="20" r="5" fill="#fbbf24"/>
+    <circle cx="54" cy="20" r="5" fill="#34d399"/>
+    <rect x="195" y="10" width="370" height="20" rx="10" fill="#ffffff" stroke="#d8ded6"/>
+    <text x="380" y="24" text-anchor="middle" font-size="11" fill="#52665f" font-family="ui-monospace, SFMono-Regular, Consolas, monospace">http://127.0.0.1:54128 · LinkPort 3.5.0</text>
+
+    <!-- App header bar -->
+    <rect x="0" y="40" width="760" height="46" fill="#ffffff"/>
+    <line x1="0" y1="86" x2="760" y2="86" stroke="#e4e9e2" stroke-width="1"/>
+    <!-- Mini LP logo -->
+    <rect x="24" y="51" width="24" height="24" rx="6" fill="#144f43"/>
+    <path d="M30 57v12h7M35 64v-7h4.2a3.6 3.6 0 0 1 0 7H35Z" fill="none" stroke="#d2ff8c" stroke-width="2"/>
+    <text x="56" y="68" font-size="14.5" font-weight="700" fill="#172e27">LinkPort</text>
+    <rect x="128" y="53" width="128" height="20" rx="10" fill="#edf4ec"/>
+    <text x="192" y="67" text-anchor="middle" font-size="10.5" fill="#104e42" font-weight="600">桌面端 · 后台托盘客户端</text>
+    <text x="540" y="67" text-anchor="end" font-size="11.5" fill="#52665f">alice@company.com (@alice)</text>
+    <rect x="554" y="52" width="60" height="22" rx="6" fill="#f7f8f3" stroke="#d8ded6"/>
+    <text x="584" y="66.5" text-anchor="middle" font-size="10.5" fill="#172e27">修改密码</text>
+    <rect x="620" y="52" width="56" height="22" rx="6" fill="#f7f8f3" stroke="#d8ded6"/>
+    <text x="648" y="66.5" text-anchor="middle" font-size="10.5" fill="#172e27">退出登录</text>
+    <rect x="682" y="52" width="54" height="22" rx="6" fill="#fef2f2" stroke="#fecaca"/>
+    <text x="709" y="66.5" text-anchor="middle" font-size="10.5" fill="#b91c1c">退出后台</text>
+
+    <!-- Title row -->
+    <text x="24" y="110" font-size="10" font-weight="700" fill="#647871" letter-spacing="1">DESKTOP · FRP TRAY</text>
+    <circle cx="152" cy="106.5" r="3.5" fill="#10b981"/>
+    <text x="160" y="110" font-size="10.5" font-weight="600" fill="#0f766e">设备自动在线</text>
+    <text x="24" y="138" font-size="22" font-weight="700" fill="#172e27">隧道服务</text>
+    <rect x="642" y="114" width="94" height="30" rx="8" fill="#104e42"/>
+    <text x="689" y="133" text-anchor="middle" font-size="12" font-weight="600" fill="#ffffff">＋ 添加服务</text>
+
+    <!-- Desktop status bar -->
+    <rect x="24" y="152" width="712" height="36" rx="10" fill="#ffffff" stroke="#d8ded6"/>
+    <circle cx="40" cy="170" r="4" fill="#10b981"/>
+    <text x="51" y="174" font-size="11.5" fill="#3a5049">托盘常驻中 · 2 项发布在线 · 已绑定本机设备（休眠自动恢复）</text>
+    <rect x="454" y="159" width="72" height="22" rx="6" fill="#edf4ec"/>
+    <text x="490" y="173.5" text-anchor="middle" font-size="10.5" fill="#104e42" font-weight="600">☑ 开机自启</text>
+    <rect x="534" y="159" width="60" height="22" rx="6" fill="#f7f8f3" stroke="#d8ded6"/>
+    <text x="564" y="173.5" text-anchor="middle" font-size="10.5" fill="#172e27">立即重连</text>
+    <rect x="600" y="159" width="60" height="22" rx="6" fill="#f7f8f3" stroke="#d8ded6"/>
+    <text x="630" y="173.5" text-anchor="middle" font-size="10.5" fill="#172e27">暂停全部</text>
+    <rect x="666" y="159" width="60" height="22" rx="6" fill="#f7f8f3" stroke="#d8ded6"/>
+    <text x="696" y="173.5" text-anchor="middle" font-size="10.5" fill="#172e27">检查更新</text>
+
+    <!-- Tabs -->
+    <g transform="translate(24, 198)" font-size="11.5">
+      <rect x="0" y="0" width="96" height="26" rx="7" fill="#104e42"/>
+      <text x="48" y="17" text-anchor="middle" fill="#ffffff" font-weight="600">我的服务 (3)</text>
+      <rect x="104" y="0" width="116" height="26" rx="7" fill="#ffffff" stroke="#d8ded6"/>
+      <text x="162" y="17" text-anchor="middle" fill="#52665f">远程 TCP (1/1)</text>
+      <rect x="228" y="0" width="88" height="26" rx="7" fill="#ffffff" stroke="#d8ded6"/>
+      <text x="272" y="17" text-anchor="middle" fill="#52665f">团队共享 (1)</text>
+      <rect x="324" y="0" width="96" height="26" rx="7" fill="#ffffff" stroke="#d8ded6"/>
+      <text x="372" y="17" text-anchor="middle" fill="#52665f">已绑定设备 (2)</text>
+      <rect x="428" y="0" width="76" height="26" rx="7" fill="#ffffff" stroke="#d8ded6"/>
+      <text x="466" y="17" text-anchor="middle" fill="#52665f">运行日志</text>
+    </g>
+
+    <!-- Service Card 1: Healthy Web App (Tunnel Online + Port Reachable) -->
+    <g transform="translate(24, 236)">
+      <rect x="0" y="0" width="712" height="86" rx="12" fill="#ffffff" stroke="#d8ded6"/>
+      <text x="16" y="26" font-size="15" font-weight="700" fill="#172e27">codeup</text>
+      <!-- Badges -->
+      <rect x="78" y="12" width="38" height="19" rx="9.5" fill="#e0f2fe"/>
+      <text x="97" y="25" text-anchor="middle" font-size="10" font-weight="700" fill="#0369a1">WEB</text>
+      <rect x="122" y="12" width="42" height="19" rx="9.5" fill="#dcfce7"/>
+      <text x="143" y="25" text-anchor="middle" font-size="10" font-weight="600" fill="#15803d">在线</text>
+      <rect x="170" y="12" width="68" height="19" rx="9.5" fill="#d1fae5" stroke="#6ee7b7" stroke-width="0.8"/>
+      <text x="204" y="25" text-anchor="middle" font-size="10" font-weight="600" fill="#047857">● 端口可达</text>
+      <rect x="244" y="12" width="56" height="19" rx="9.5" fill="#edf4ec"/>
+      <text x="272" y="25" text-anchor="middle" font-size="10" font-weight="600" fill="#104e42">本机发布</text>
+      <rect x="306" y="12" width="76" height="19" rx="9.5" fill="#edf4ec"/>
+      <text x="344" y="25" text-anchor="middle" font-size="10" font-weight="600" fill="#104e42">本机后台自启</text>
+
+      <text x="16" y="48" font-size="11.5" fill="#52665f">127.0.0.1:4318 · 重写 Host/Origin</text>
+      <text x="16" y="69" font-size="12" font-weight="600" fill="#104e42" font-family="ui-monospace, SFMono-Regular, Consolas, monospace">https://lp-alice-codeup.example.com/</text>
+
+      <!-- Action buttons -->
+      <rect x="446" y="29" width="54" height="26" rx="7" fill="#104e42"/>
+      <text x="473" y="46" text-anchor="middle" font-size="11" font-weight="600" fill="#ffffff">打开 ↗</text>
+      <rect x="506" y="29" width="46" height="26" rx="7" fill="#edf4ec" stroke="#99d5be"/>
+      <text x="529" y="46" text-anchor="middle" font-size="11" font-weight="600" fill="#104e42">扫码</text>
+      <rect x="558" y="29" width="44" height="26" rx="7" fill="#f7f8f3" stroke="#d8ded6"/>
+      <text x="580" y="46" text-anchor="middle" font-size="11" fill="#172e27">复制</text>
+      <rect x="608" y="29" width="44" height="26" rx="7" fill="#f7f8f3" stroke="#d8ded6"/>
+      <text x="630" y="46" text-anchor="middle" font-size="11" fill="#172e27">诊断</text>
+      <rect x="658" y="29" width="40" height="26" rx="7" fill="#f7f8f3" stroke="#d8ded6"/>
+      <text x="678" y="46" text-anchor="middle" font-size="11" fill="#172e27">停止</text>
+    </g>
+
+    <!-- Service Card 2: Tunnel Online, Local Port Refused (Proactive Warning!) -->
+    <g transform="translate(24, 332)">
+      <rect x="0" y="0" width="712" height="78" rx="12" fill="#ffffff" stroke="#e9d8a6"/>
+      <text x="16" y="26" font-size="15" font-weight="700" fill="#172e27">vite-dev</text>
+      <rect x="86" y="12" width="38" height="19" rx="9.5" fill="#e0f2fe"/>
+      <text x="105" y="25" text-anchor="middle" font-size="10" font-weight="700" fill="#0369a1">WEB</text>
+      <rect x="130" y="12" width="42" height="19" rx="9.5" fill="#dcfce7"/>
+      <text x="151" y="25" text-anchor="middle" font-size="10" font-weight="600" fill="#15803d">在线</text>
+      <rect x="178" y="12" width="84" height="19" rx="9.5" fill="#fef3c7" stroke="#f59e0b" stroke-width="0.8"/>
+      <text x="220" y="25" text-anchor="middle" font-size="10" font-weight="600" fill="#b45309">⚠ 端口未监听</text>
+      <rect x="268" y="12" width="56" height="19" rx="9.5" fill="#edf4ec"/>
+      <text x="296" y="25" text-anchor="middle" font-size="10" font-weight="600" fill="#104e42">本机发布</text>
+
+      <text x="16" y="48" font-size="11.5" fill="#b45309">127.0.0.1:5173 · 请先启动本机应用，LinkPort 将自动重新检测</text>
+      <text x="16" y="66" font-size="11.5" fill="#647871" font-family="ui-monospace, SFMono-Regular, Consolas, monospace">https://lp-alice-vite-dev.example.com/</text>
+
+      <rect x="556" y="26" width="46" height="26" rx="7" fill="#f7f8f3" stroke="#d8ded6"/>
+      <text x="579" y="43" text-anchor="middle" font-size="11" fill="#172e27">扫码</text>
+      <rect x="608" y="26" width="44" height="26" rx="7" fill="#fef3c7" stroke="#f59e0b"/>
+      <text x="630" y="43" text-anchor="middle" font-size="11" font-weight="600" fill="#92400e">诊断</text>
+      <rect x="658" y="26" width="40" height="26" rx="7" fill="#f7f8f3" stroke="#d8ded6"/>
+      <text x="678" y="43" text-anchor="middle" font-size="11" fill="#172e27">停止</text>
+    </g>
+
+    <!-- Service Card 3: Private STCP TCP Service published by another device -->
+    <g transform="translate(24, 420)">
+      <rect x="0" y="0" width="712" height="72" rx="12" fill="#ffffff" stroke="#d8ded6"/>
+      <text x="16" y="26" font-size="15" font-weight="700" fill="#172e27">postgres-lab</text>
+      <rect x="120" y="12" width="38" height="19" rx="9.5" fill="#ede9fe"/>
+      <text x="139" y="25" text-anchor="middle" font-size="10" font-weight="700" fill="#6d28d9">TCP</text>
+      <rect x="164" y="12" width="42" height="19" rx="9.5" fill="#dcfce7"/>
+      <text x="185" y="25" text-anchor="middle" font-size="10" font-weight="600" fill="#15803d">在线</text>
+      <rect x="212" y="12" width="114" height="19" rx="9.5" fill="#f1f5f9"/>
+      <text x="269" y="25" text-anchor="middle" font-size="10" font-weight="600" fill="#475569">由 MacBook-Pro 发布</text>
+
+      <text x="16" y="51" font-size="11.5" fill="#52665f">127.0.0.1:5432 · 公网零裸端口 · 支持固定本地端口自动恢复（绑定目标端口校验）</text>
+
+      <rect x="576" y="23" width="72" height="26" rx="7" fill="#104e42"/>
+      <text x="612" y="40" text-anchor="middle" font-size="11" font-weight="600" fill="#ffffff">接入 TCP</text>
+      <rect x="654" y="23" width="44" height="26" rx="7" fill="#f7f8f3" stroke="#d8ded6"/>
+      <text x="676" y="40" text-anchor="middle" font-size="11" fill="#172e27">停止</text>
+    </g>
+  </g>
+
+  <!-- ==================== RIGHT: QR SCAN & DIAGNOSTIC CARDS ==================== -->
+  <g transform="translate(822, 32)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+
+    <!-- Top Right Card: Pure Local SVG QR Modal -->
+    <g filter="url(#popShadow)">
+      <rect x="0" y="0" width="344" height="266" rx="16" fill="#ffffff" stroke="#d8ded6"/>
+      <text x="20" y="30" font-size="15" font-weight="700" fill="#172e27">手机扫码访问</text>
+      <rect x="234" y="14" width="90" height="20" rx="10" fill="#edf4ec"/>
+      <text x="279" y="27.5" text-anchor="middle" font-size="10" font-weight="600" fill="#104e42">纯本地 SVG 生成</text>
+
+      <!-- Crisp decorative QR visual with proper quiet zone & 3 finder patterns -->
+      <g transform="translate(110, 42)">
+        <rect x="0" y="0" width="124" height="124" rx="10" fill="#ffffff" stroke="#d8ded6"/>
+        <g transform="translate(12, 12)" fill="#172e27">
+          <!-- Top-left finder -->
+          <path d="M0 0h28v28H0zM4 4v20h20V4zM8 8h12v12H8z" fill-rule="evenodd"/>
+          <!-- Top-right finder -->
+          <path d="M72 0h28v28H72zM76 4v20h20V4zM80 8h12v12H80z" fill-rule="evenodd"/>
+          <!-- Bottom-left finder -->
+          <path d="M0 72h28v28H0zM4 76v20h20V76zM8 80h12v12H8z" fill-rule="evenodd"/>
+          <!-- Timing & alignment + data modules -->
+          <rect x="34" y="4" width="4" height="4"/><rect x="42" y="4" width="8" height="4"/><rect x="56" y="4" width="8" height="4"/>
+          <rect x="34" y="12" width="12" height="4"/><rect x="50" y="12" width="4" height="8"/><rect x="60" y="12" width="6" height="4"/>
+          <rect x="34" y="20" width="8" height="4"/><rect x="46" y="24" width="12" height="4"/><rect x="62" y="20" width="4" height="8"/>
+          <rect x="4" y="34" width="8" height="4"/><rect x="16" y="34" width="12" height="4"/><rect x="34" y="34" width="8" height="8"/><rect x="46" y="34" width="16" height="4"/><rect x="68" y="34" width="8" height="4"/><rect x="82" y="34" width="14" height="4"/>
+          <rect x="0" y="44" width="12" height="4"/><rect x="18" y="44" width="8" height="8"/><rect x="32" y="46" width="12" height="4"/><rect x="50" y="44" width="8" height="8"/><rect x="64" y="44" width="12" height="4"/><rect x="82" y="44" width="6" height="8"/><rect x="92" y="44" width="8" height="4"/>
+          <rect x="6" y="54" width="8" height="10"/><rect x="20" y="56" width="16" height="4"/><rect x="42" y="54" width="12" height="4"/><rect x="60" y="54" width="8" height="8"/><rect x="74" y="54" width="14" height="4"/><rect x="92" y="56" width="8" height="8"/>
+          <rect x="0" y="64" width="4" height="4"/><rect x="18" y="64" width="8" height="4"/><rect x="34" y="64" width="16" height="4"/><rect x="54" y="64" width="8" height="4"/><rect x="72" y="64" width="20" height="4"/>
+          <!-- Bottom-right alignment + data -->
+          <path d="M72 72h20v20H72zM76 76v12h12V76zM80 80h4v4H80z" fill-rule="evenodd"/>
+          <rect x="34" y="74" width="8" height="8"/><rect x="46" y="74" width="12" height="4"/><rect x="62" y="74" width="6" height="12"/>
+          <rect x="34" y="88" width="16" height="4"/><rect x="54" y="88" width="10" height="8"/><rect x="96" y="72" width="4" height="12"/>
+          <rect x="34" y="96" width="12" height="4"/><rect x="52" y="96" width="6" height="4"/><rect x="72" y="96" width="16" height="4"/><rect x="92" y="92" width="8" height="8"/>
+        </g>
+      </g>
+
+      <text x="172" y="185" text-anchor="middle" font-size="13" font-weight="700" fill="#172e27">codeup</text>
+      <text x="172" y="203" text-anchor="middle" font-size="10.5" fill="#104e42" font-family="ui-monospace, SFMono-Regular, Consolas, monospace">https://lp-alice-codeup.example.com/</text>
+      <text x="172" y="220" text-anchor="middle" font-size="10.5" fill="#647871">零外网请求 · 扫码后仍需统一账号登录鉴权</text>
+      <rect x="104" y="230" width="136" height="24" rx="6" fill="#104e42"/>
+      <text x="172" y="246" text-anchor="middle" font-size="10.5" font-weight="600" fill="#ffffff">复制访问链接</text>
+    </g>
+
+    <!-- Bottom Right Card: One-Click Connection Diagnostics -->
+    <g transform="translate(0, 286)" filter="url(#popShadow)">
+      <rect x="0" y="0" width="344" height="230" rx="16" fill="#ffffff" stroke="#d8ded6"/>
+      <text x="20" y="30" font-size="15" font-weight="700" fill="#172e27">连接诊断 · codeup</text>
+      <rect x="258" y="14" width="66" height="20" rx="10" fill="#d1fae5"/>
+      <text x="291" y="27.5" text-anchor="middle" font-size="10" font-weight="600" fill="#047857">全部就绪</text>
+
+      <!-- Checklist rows -->
+      <g transform="translate(20, 48)" font-size="12">
+        <rect x="0" y="0" width="304" height="28" rx="7" fill="#f7f8f3"/>
+        <text x="12" y="18.5" fill="#047857" font-weight="700">✓</text>
+        <text x="30" y="18.5" fill="#172e27" font-weight="600">控制台认证与设备绑定</text>
+        <text x="292" y="18.5" text-anchor="end" fill="#047857" font-size="11">有效</text>
+
+        <rect x="0" y="34" width="304" height="28" rx="7" fill="#f7f8f3"/>
+        <text x="12" y="52.5" fill="#047857" font-weight="700">✓</text>
+        <text x="30" y="52.5" fill="#172e27" font-weight="600">FRP 隧道与服务端心跳</text>
+        <text x="292" y="52.5" text-anchor="end" fill="#047857" font-size="11">在线 · 6 秒前</text>
+
+        <rect x="0" y="68" width="304" height="28" rx="7" fill="#f7f8f3"/>
+        <text x="12" y="86.5" fill="#047857" font-weight="700">✓</text>
+        <text x="30" y="86.5" fill="#172e27" font-weight="600">本机回环目标端口</text>
+        <text x="292" y="86.5" text-anchor="end" fill="#047857" font-size="11" font-family="ui-monospace, Consolas, monospace">127.0.0.1:4318 · 1ms</text>
+      </g>
+
+      <text x="20" y="169" font-size="11" fill="#52665f">诊断摘要采用严格白名单脱敏（不含账号、域名与凭据）</text>
+
+      <!-- Bottom action buttons -->
+      <rect x="20" y="184" width="144" height="30" rx="8" fill="#f7f8f3" stroke="#d8ded6"/>
+      <text x="92" y="203" text-anchor="middle" font-size="11.5" font-weight="600" fill="#172e27">重新检测</text>
+      <rect x="176" y="184" width="148" height="30" rx="8" fill="#104e42"/>
+      <text x="250" y="203" text-anchor="middle" font-size="11.5" font-weight="600" fill="#ffffff">复制脱敏诊断摘要</text>
+    </g>
+  </g>
+</svg>
