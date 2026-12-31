@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -46,7 +47,6 @@ var (
 	procDestroyIcon         = user32.NewProc("DestroyIcon")
 	procMessageBoxW         = user32.NewProc("MessageBoxW")
 	procShellNotifyIconW    = shell32.NewProc("Shell_NotifyIconW")
-	procShellExecuteW       = shell32.NewProc("ShellExecuteW")
 	procCreateDIBSection    = gdi32.NewProc("CreateDIBSection")
 	procCreateBitmap        = gdi32.NewProc("CreateBitmap")
 	procDeleteObject        = gdi32.NewProc("DeleteObject")
@@ -202,6 +202,7 @@ type winTray struct {
 	lastOpenClick time.Time
 	iconAdded     bool
 	updateBusy    atomic.Bool
+	openAlertBusy atomic.Bool
 }
 
 var (
@@ -218,12 +219,6 @@ func showMessageBox(title, msg string, flags uintptr) uintptr {
 
 func showFatalError(title, msg string) {
 	showMessageBox(title, msg, mbOK|mbIconError)
-}
-
-func openShellTarget(target string) {
-	verb, _ := windows.UTF16PtrFromString("open")
-	tgt, _ := windows.UTF16PtrFromString(target)
-	_, _, _ = procShellExecuteW.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(tgt)), 0, 0, 1)
 }
 
 func runPlatform(ctx context.Context, cancel context.CancelFunc, app *desktop.App, host string, autostart desktop.AutostartController, openInitial bool, onReady func()) error {
@@ -479,7 +474,66 @@ func (t *winTray) openConsole() {
 	t.lastOpenClick = now
 	t.mu.Unlock()
 	url := t.app.LaunchURL(t.host)
-	go openShellTarget(url)
+	go t.launchBrowserURL(url, true)
+}
+
+func (t *winTray) launchBrowserURL(rawURL string, isConsole bool) {
+	label := "网页链接"
+	if isConsole {
+		label = "本地控制台"
+	}
+	fallbackExe, err := openBrowserURL(rawURL)
+	if err == nil {
+		if fallbackExe != "" {
+			t.app.Logf("系统默认浏览器打开失败，已自动使用备用浏览器（%s）打开%s（%s）", filepath.Base(fallbackExe), label, redactURLForLog(rawURL))
+		}
+		return
+	}
+	if errors.Is(err, windows.ERROR_CANCELLED) {
+		return
+	}
+	t.app.Logf("打开%s失败（%s）：%v", label, redactURLForLog(rawURL), err)
+	if t.ctx != nil && t.ctx.Err() != nil {
+		return
+	}
+
+	copied := copyTextToClipboard(rawURL)
+	if !t.openAlertBusy.CompareAndSwap(false, true) {
+		return
+	}
+	defer t.openAlertBusy.Store(false)
+
+	var msg string
+	if isConsole {
+		if copied {
+			msg = fmt.Sprintf("无法自动打开本地控制台（%v）。\n\n已将控制台一次性链接复制到剪贴板（30 秒内有效），请手动粘贴到浏览器地址栏打开；如已过期请再次点击托盘图标重新生成。\n\n建议在 Windows「设置 → 应用 → 默认应用」中重新设置默认浏览器。", err)
+		} else {
+			msg = fmt.Sprintf("无法自动打开本地控制台（%v），且复制到剪贴板失败。\n\n请手动在浏览器打开以下一次性链接（30 秒内有效）：\n%s\n\n建议在 Windows「设置 → 应用 → 默认应用」中重新设置默认浏览器。", err, rawURL)
+		}
+	} else {
+		if copied {
+			msg = fmt.Sprintf("无法自动打开下载页面（%v）。\n\n已将链接复制到剪贴板，请手动粘贴到浏览器地址栏打开：\n%s\n\n建议在 Windows「设置 → 应用 → 默认应用」中重新设置默认浏览器。", err, rawURL)
+		} else {
+			msg = fmt.Sprintf("无法自动打开下载页面（%v）。\n\n请手动在浏览器打开以下链接：\n%s\n\n建议在 Windows「设置 → 应用 → 默认应用」中重新设置默认浏览器。", err, rawURL)
+		}
+	}
+	showMessageBox("LinkPort 无法自动打开浏览器", msg, mbOK|mbIconWarning)
+}
+
+func (t *winTray) openFolder(dir string) {
+	err := openFolderPath(dir)
+	if err == nil || errors.Is(err, windows.ERROR_CANCELLED) {
+		return
+	}
+	t.app.Logf("打开日志目录失败（%s）：%v", dir, err)
+	if t.ctx != nil && t.ctx.Err() != nil {
+		return
+	}
+	if !t.openAlertBusy.CompareAndSwap(false, true) {
+		return
+	}
+	defer t.openAlertBusy.Store(false)
+	showMessageBox("LinkPort 打开日志目录失败", fmt.Sprintf("无法自动打开日志目录（%v）。\n\n目录路径：%s", err, dir), mbOK|mbIconWarning)
 }
 
 func (t *winTray) showContextMenu() {
@@ -573,7 +627,7 @@ func (t *winTray) showContextMenu() {
 		}()
 	case cmdOpenLogs:
 		if dir := t.app.LogDir(); dir != "" {
-			go openShellTarget(dir)
+			go t.openFolder(dir)
 		}
 	case cmdCheckUpdate:
 		go t.handleCheckUpdate()
@@ -622,7 +676,7 @@ func (t *winTray) handleCheckUpdate() {
 	if !st.CanSelfUpdate {
 		prompt := fmt.Sprintf("发现新版本 %s（当前 %s）。\n\n是否打开浏览器前往控制台下载安装包？", st.LatestVersion, st.CurrentVersion)
 		if showMessageBox("LinkPort 发现新版本", prompt, mbYesNo|mbIconInfo) == idYes && st.DownloadURL != "" {
-			openShellTarget(st.DownloadURL)
+			t.launchBrowserURL(st.DownloadURL, false)
 		}
 		return
 	}
@@ -638,7 +692,7 @@ func (t *winTray) handleCheckUpdate() {
 		}
 		fallback := fmt.Sprintf("%s\n\n是否改为打开控制台手动下载新版？", err.Error())
 		if showMessageBox("LinkPort 更新失败", fallback, mbYesNo|mbIconWarning) == idYes && st.DownloadURL != "" {
-			openShellTarget(st.DownloadURL)
+			t.launchBrowserURL(st.DownloadURL, false)
 		}
 		return
 	}
@@ -652,7 +706,7 @@ func (t *winTray) handleCheckUpdate() {
 		if err != nil && !errors.Is(err, context.Canceled) && ctx.Err() == nil {
 			fallback := fmt.Sprintf("%s\n\n是否改为打开控制台手动下载新版？", err.Error())
 			if showMessageBox("LinkPort 更新失败", fallback, mbYesNo|mbIconWarning) == idYes && st.DownloadURL != "" {
-				openShellTarget(st.DownloadURL)
+				t.launchBrowserURL(st.DownloadURL, false)
 			}
 		}
 	}

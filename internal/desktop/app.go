@@ -466,6 +466,14 @@ func (a *App) LogDir() string {
 	return a.logger.Dir()
 }
 
+// Logf writes a diagnostic line to the desktop rolling log when configured.
+func (a *App) Logf(format string, args ...any) {
+	if a == nil || a.logger == nil {
+		return
+	}
+	a.logger.Logf(format, args...)
+}
+
 func (a *App) PortalURL() string {
 	return a.portal
 }
